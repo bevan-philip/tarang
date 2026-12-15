@@ -81,7 +81,11 @@ async fn poll_feed(
         && !update.disabled
     {
         log_skipped(&parsed.skipped);
-        database::create_articles(db, feed.pk, &parsed.articles, filters).await?;
+        if let Err(e) = database::create_articles(db, feed.pk, &parsed.articles, filters).await {
+            let update = poll::storing_failed(feed, format!("storing articles failed: {e}"), now);
+            record_poll(db, feed.pk, &update).await?;
+            return Ok(update.last_error);
+        }
     }
 
     // Another feed may have moved to the same URL since the check above.
@@ -347,6 +351,42 @@ mod tests {
         assert_eq!(stored.last_refresh, Some(1000 + 7200));
         assert_eq!(stored.etag.as_deref(), Some("\"v1\""));
         assert_eq!(stored.failure_count, 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failing_to_store_articles_backs_off_and_keeps_validators() {
+        let db = test_db().await;
+        let app = Router::new().route("/feed", get(|| async { ([(header::ETAG, "\"v1\"")], RSS) }));
+        let (base, server) = serve(app).await;
+        let feed = add_feed(&db, &format!("{base}/feed")).await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_articles BEFORE INSERT ON article
+             BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+        )
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+        let summary = sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        assert_eq!(summary.failed, 1);
+
+        let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
+        assert_eq!(stored.failure_count, 1);
+        assert!(!stored.disabled);
+        assert!(
+            stored
+                .last_error
+                .as_deref()
+                .unwrap()
+                .starts_with("storing articles failed")
+        );
+        assert_eq!(stored.etag, None);
+        assert_eq!(
+            stored.next_poll_at,
+            Some(1000 + 7200 + poll::jitter(feed.pk, 7200))
+        );
 
         server.abort();
     }

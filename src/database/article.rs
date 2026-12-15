@@ -52,7 +52,7 @@ pub async fn create_articles(
     });
 
     qb.push(
-        r#" ON CONFLICT(guid) DO UPDATE SET
+        r#" ON CONFLICT(feed, guid) DO UPDATE SET
                 url          = excluded.url,
                 title        = excluded.title,
                 content      = excluded.content,
@@ -319,4 +319,115 @@ pub async fn list_articles_by_pks(
         .await?;
 
     Ok(articles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::create_feed;
+
+    async fn test_db() -> Db {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        Db {
+            read: pool.clone(),
+            write: pool,
+        }
+    }
+
+    async fn seed_feed(db: &Db, url: &str) -> i64 {
+        create_feed(db, "Feed", url, "", None, None, None, false)
+            .await
+            .unwrap()
+            .pk
+    }
+
+    fn parsed(url: &str, guid: &str, title: &str) -> ParsedArticle {
+        ParsedArticle {
+            url: url.into(),
+            guid: guid.into(),
+            title: Some(title.into()),
+            content: String::new(),
+            summary: None,
+            published_at: Utc::now(),
+        }
+    }
+
+    async fn titles_for_feed(db: &Db, feed: i64) -> Vec<String> {
+        sqlx::query_scalar("SELECT title FROM article WHERE feed = ? ORDER BY pk")
+            .bind(feed)
+            .fetch_all(&db.read)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refetching_a_guid_updates_the_article() {
+        let db = test_db().await;
+        let feed = seed_feed(&db, "https://example.com/feed").await;
+
+        create_articles(
+            &db,
+            feed,
+            &[parsed("https://example.com/a", "g", "Old")],
+            &[],
+        )
+        .await
+        .unwrap();
+        create_articles(
+            &db,
+            feed,
+            &[parsed("https://example.com/a", "g", "New")],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(titles_for_feed(&db, feed).await, vec!["New"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_guid_at_a_known_url_is_a_new_article() {
+        let db = test_db().await;
+        let feed = seed_feed(&db, "https://example.com/feed").await;
+
+        create_articles(
+            &db,
+            feed,
+            &[parsed("https://example.com/a", "g1", "First")],
+            &[],
+        )
+        .await
+        .unwrap();
+        create_articles(
+            &db,
+            feed,
+            &[parsed("https://example.com/a", "g2", "Reissued")],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(titles_for_feed(&db, feed).await, vec!["First", "Reissued"]);
+    }
+
+    #[tokio::test]
+    async fn two_feeds_can_carry_the_same_article() {
+        let db = test_db().await;
+        let first = seed_feed(&db, "https://example.com/first").await;
+        let second = seed_feed(&db, "https://example.com/second").await;
+        let article = parsed("https://example.com/a", "g", "Shared");
+
+        create_articles(&db, first, std::slice::from_ref(&article), &[])
+            .await
+            .unwrap();
+        create_articles(&db, second, &[article], &[]).await.unwrap();
+
+        assert_eq!(titles_for_feed(&db, first).await, vec!["Shared"]);
+        assert_eq!(titles_for_feed(&db, second).await, vec!["Shared"]);
+    }
 }
