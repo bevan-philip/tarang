@@ -231,6 +231,34 @@ fn backoff(refresh_interval: i64, failure_count: i64) -> i64 {
         .max(refresh_interval)
 }
 
+// Storing a fetched feed's articles failed. The fault is Tarang's rather than
+// the server's, so the feed backs off but is never disabled for it. The old
+// validators are kept: saving the new ones would make the next poll a 304
+// and lose these articles.
+pub fn storing_failed(feed: &Feed, message: String, now: i64) -> PollUpdate {
+    failed(feed, &PollUpdate::default(), message, None, false, now)
+}
+
+fn failed(
+    feed: &Feed,
+    base: &PollUpdate,
+    message: String,
+    retry_after: Option<i64>,
+    may_disable: bool,
+    now: i64,
+) -> PollUpdate {
+    let failure_count = feed.failure_count + 1;
+    let retry_after = retry_after.unwrap_or(0).min(MAX_BACKOFF_SECS);
+    let delay = backoff(feed.refresh_interval, failure_count).max(retry_after);
+    PollUpdate {
+        next_poll_at: schedule(feed, &FeedHints::of(feed), delay, now),
+        failure_count,
+        disabled: may_disable && failure_count >= MAX_FAILURES,
+        last_error: Some(message),
+        ..base.clone()
+    }
+}
+
 fn is_permanent(redirect: &Redirect) -> bool {
     matches!(redirect.status, 301 | 308)
 }
@@ -281,7 +309,6 @@ fn schedule(feed: &Feed, hints: &FeedHints, delay: i64, now: i64) -> i64 {
 // moved to; the feed is then disabled rather than duplicated. A move is only
 // followed once the new URL has served the feed.
 pub fn next_state(feed: &Feed, outcome: &Outcome, moved_to_taken: bool, now: i64) -> PollUpdate {
-    let interval = feed.refresh_interval;
     let moved_to = outcome.moved_to.clone().filter(|url| *url != feed.url);
     let base = PollUpdate {
         redirected_to: outcome.redirected_to.clone(),
@@ -311,16 +338,7 @@ pub fn next_state(feed: &Feed, outcome: &Outcome, moved_to_taken: bool, now: i64
     };
 
     let failure = |message: String, retry_after: Option<i64>, may_disable: bool| {
-        let failure_count = feed.failure_count + 1;
-        let retry_after = retry_after.unwrap_or(0).min(MAX_BACKOFF_SECS);
-        let delay = backoff(interval, failure_count).max(retry_after);
-        PollUpdate {
-            next_poll_at: schedule(feed, &FeedHints::of(feed), delay, now),
-            failure_count,
-            disabled: may_disable && failure_count >= MAX_FAILURES,
-            last_error: Some(message),
-            ..base.clone()
-        }
+        failed(feed, &base, message, retry_after, may_disable, now)
     };
 
     match &outcome.fetch {
@@ -604,6 +622,19 @@ mod tests {
 
         let not_a_feed = Fetch::NotAFeed("bad xml".to_string()).into();
         assert!(next_state(&feed(MAX_FAILURES - 1), &not_a_feed, false, NOW).disabled);
+    }
+
+    #[test]
+    fn storing_failures_back_off_keep_validators_and_never_disable() {
+        let first = storing_failed(&feed(0), "disk full".to_string(), NOW);
+        assert_eq!(first.next_poll_at, NOW + 7200 + jitter(1, 7200));
+        assert_eq!(first.failure_count, 1);
+        assert_eq!(first.last_error.as_deref(), Some("disk full"));
+        assert_eq!(first.last_refresh, None);
+        assert_eq!(first.validators, None);
+
+        let many = storing_failed(&feed(MAX_FAILURES * 2), "disk full".to_string(), NOW);
+        assert!(!many.disabled);
     }
 
     #[test]
