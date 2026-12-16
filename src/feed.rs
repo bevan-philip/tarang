@@ -210,6 +210,7 @@ pub async fn import_opml_feeds(
 pub enum SkipReason {
     NoLink { entry_id: String },
     NoDate { url: String },
+    Malformed { entry_id: String, reason: String },
 }
 
 pub struct ParsedFeedResult {
@@ -379,6 +380,9 @@ pub fn log_skipped(skipped: &[SkipReason]) {
             }
             SkipReason::NoDate { url } => {
                 tracing::warn!(url = %url, "skipping entry: no published or updated date")
+            }
+            SkipReason::Malformed { entry_id, reason } => {
+                tracing::warn!(entry_id = %entry_id, reason = %reason, "skipping entry: malformed")
             }
         }
     }
