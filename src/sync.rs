@@ -185,6 +185,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn publication_poll_stores_new_documents_and_backs_off_on_errors() {
+        use crate::atproto::test_server;
+
+        let db = test_db().await;
+        let repo = test_server::spawn("https://example.com").await;
+        repo.add_document("d1", "/one", "One");
+        let feed = add_feed(&db, test_server::URI).await;
+
+        let summary = sync_feeds_at(&db, &client(), &repo.config, 1000)
+            .await
+            .unwrap();
+        assert_eq!(summary.succeeded, 1);
+        repo.add_document("d2", "/two", "Two");
+        sync_feeds_at(&db, &client(), &repo.config, 1000 + 7200)
+            .await
+            .unwrap();
+        let mut urls: Vec<String> = database::list_all_articles(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.url)
+            .collect();
+        urls.sort();
+        assert_eq!(urls, ["https://example.com/one", "https://example.com/two"]);
+
+        *repo.failing.lock().unwrap() = true;
+        let summary = sync_feeds_at(&db, &client(), &repo.config, 1000 + 2 * 7200)
+            .await
+            .unwrap();
+        assert_eq!(summary.failed, 1);
+        let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
+        assert_eq!(stored.failure_count, 1);
+        assert!(stored.last_error.unwrap().contains("upstream down"));
+    }
+
     async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         use axum::{Router, routing::get};
 

@@ -7,6 +7,12 @@ use crate::feed::{ParsedFeedResult, SkipReason};
 use crate::http;
 
 pub const PUBLICATION: &str = "site.standard.publication";
+const DOCUMENT: &str = "site.standard.document";
+// Repos list newest first only when record keys are TIDs, as the lexicon
+// requires; some publishers key documents by slug anyway, so the whole
+// collection is read, up to a bound for very large repos.
+const DOCUMENT_PAGES: usize = 10;
+const PAGE_SIZE: &str = "100";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AtprotoError {
@@ -278,13 +284,183 @@ fn text_to_html(text: &str) -> String {
 
 /// Fetches a publication and its documents, shaped like a parsed feed.
 pub async fn fetch_publication(
-    _client: &reqwest::Client,
-    _config: &AtprotoConfig,
+    client: &reqwest::Client,
+    config: &AtprotoConfig,
     uri: &PublicationUri,
 ) -> Result<ParsedFeedResult, AtprotoError> {
-    Err(AtprotoError::Invalid(format!(
-        "fetching {uri} is not supported yet"
-    )))
+    let pds = resolve_pds(client, config, &uri.did).await?;
+
+    let publication: Record = get_json(
+        client,
+        &xrpc_url(
+            &pds,
+            "com.atproto.repo.getRecord",
+            &[
+                ("repo", &uri.did),
+                ("collection", PUBLICATION),
+                ("rkey", &uri.rkey),
+            ],
+        )?,
+    )
+    .await?;
+
+    let mut documents = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..DOCUMENT_PAGES {
+        let mut params = vec![
+            ("repo", uri.did.as_str()),
+            ("collection", DOCUMENT),
+            ("limit", PAGE_SIZE),
+        ];
+        if let Some(cursor) = &cursor {
+            params.push(("cursor", cursor));
+        }
+        let page: RecordPage = get_json(
+            client,
+            &xrpc_url(&pds, "com.atproto.repo.listRecords", &params)?,
+        )
+        .await?;
+        let done = page.records.is_empty() || page.cursor.is_none();
+        documents.extend(page.records);
+        cursor = page.cursor;
+        if done {
+            break;
+        }
+    }
+
+    publication_feed(uri, publication.value, documents)
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordPage {
+    records: Vec<Record>,
+    cursor: Option<String>,
+}
+
+fn xrpc_url(pds: &str, method: &str, params: &[(&str, &str)]) -> Result<String, AtprotoError> {
+    reqwest::Url::parse_with_params(&format!("{pds}/xrpc/{method}"), params)
+        .map(String::from)
+        .map_err(|e| AtprotoError::Invalid(format!("PDS address {pds} is not valid: {e}")))
+}
+
+#[cfg(test)]
+pub(crate) mod test_server {
+    use axum::{
+        Json, Router,
+        extract::{Query, State},
+        http::StatusCode,
+        response::IntoResponse,
+        routing::get,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    pub const DID: &str = "did:plc:testpublisher";
+    pub const URI: &str = "at://did:plc:testpublisher/site.standard.publication/blog";
+
+    /// A PLC directory and PDS in one, serving a single repo.
+    pub struct FakeRepo {
+        pub config: AtprotoConfig,
+        pub documents: Arc<Mutex<Vec<serde_json::Value>>>,
+        pub failing: Arc<Mutex<bool>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeRepo {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl FakeRepo {
+        pub fn add_document(&self, rkey: &str, path: &str, title: &str) {
+            self.documents.lock().unwrap().push(serde_json::json!({
+                "uri": format!("at://{DID}/site.standard.document/{rkey}"),
+                "value": {
+                    "site": URI,
+                    "path": path,
+                    "title": title,
+                    "publishedAt": "2026-01-01T00:00:00Z"
+                }
+            }));
+        }
+    }
+
+    #[derive(Clone)]
+    struct Repo {
+        base: String,
+        documents: Arc<Mutex<Vec<serde_json::Value>>>,
+        failing: Arc<Mutex<bool>>,
+    }
+
+    pub async fn spawn(publication_url: &str) -> FakeRepo {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let repo = Repo {
+            base: base.clone(),
+            documents: Default::default(),
+            failing: Default::default(),
+        };
+        let publication = serde_json::json!({
+            "uri": URI,
+            "value": { "url": publication_url, "name": "Test Publication" }
+        });
+        let app = Router::new()
+            .route(
+                &format!("/{DID}"),
+                get(|State(repo): State<Repo>| async move {
+                    Json(serde_json::json!({
+                        "id": DID,
+                        "service": [{
+                            "id": "#atproto_pds",
+                            "type": "AtprotoPersonalDataServer",
+                            "serviceEndpoint": repo.base
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.getRecord",
+                get(move |State(repo): State<Repo>| async move {
+                    if *repo.failing.lock().unwrap() {
+                        return (StatusCode::BAD_GATEWAY, "upstream down").into_response();
+                    }
+                    Json(publication).into_response()
+                }),
+            )
+            .route("/xrpc/com.atproto.repo.listRecords", get(list_records))
+            .with_state(repo.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        FakeRepo {
+            config: AtprotoConfig {
+                plc_directory: base,
+            },
+            documents: repo.documents,
+            failing: repo.failing,
+            server,
+        }
+    }
+
+    // Pages of one record, last added first, with the index as the cursor.
+    // Like real PDSes, it returns a cursor even on the last page.
+    async fn list_records(
+        State(repo): State<Repo>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Json<serde_json::Value> {
+        let documents = repo.documents.lock().unwrap();
+        let start: usize = params.get("cursor").map_or(0, |c| c.parse().unwrap());
+        let records: Vec<_> = documents
+            .iter()
+            .rev()
+            .skip(start)
+            .take(1)
+            .cloned()
+            .collect();
+        let cursor = (start + 1).to_string();
+        Json(serde_json::json!({ "records": records, "cursor": cursor }))
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +715,74 @@ mod tests {
             canonical_url("https://a.com/blog/", "p/"),
             "https://a.com/blog/p/"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_publication_reads_every_page_until_an_empty_one() {
+        let repo = test_server::spawn("https://example.com/blog").await;
+        // A slug key sorts anywhere; here the first record added is listed last.
+        repo.add_document("newest-post", "/newest", "Newest");
+        for i in 0..4 {
+            repo.add_document(
+                &format!("d{i}"),
+                &format!("/post-{i}"),
+                &format!("Post {i}"),
+            );
+        }
+        let client = crate::http::client_builder().no_proxy().build().unwrap();
+        let uri = PublicationUri::parse(test_server::URI).unwrap();
+
+        let feed = fetch_publication(&client, &repo.config, &uri)
+            .await
+            .unwrap();
+        assert_eq!(feed.title.as_deref(), Some("Test Publication"));
+        assert_eq!(feed.link, "https://example.com/blog");
+        let urls: Vec<&str> = feed.articles.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/blog/post-3",
+                "https://example.com/blog/post-2",
+                "https://example.com/blog/post-1",
+                "https://example.com/blog/post-0",
+                "https://example.com/blog/newest"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_publication_reads_at_most_ten_pages() {
+        let repo = test_server::spawn("https://example.com").await;
+        for i in 0..12 {
+            repo.add_document(
+                &format!("d{i}"),
+                &format!("/post-{i}"),
+                &format!("Post {i}"),
+            );
+        }
+        let client = crate::http::client_builder().no_proxy().build().unwrap();
+        let uri = PublicationUri::parse(test_server::URI).unwrap();
+
+        let feed = fetch_publication(&client, &repo.config, &uri)
+            .await
+            .unwrap();
+        // One record per page in the fake, so the two added first are not read.
+        assert_eq!(feed.articles.len(), 10);
+        assert_eq!(feed.articles[9].url, "https://example.com/post-2");
+    }
+
+    #[tokio::test]
+    async fn fetch_publication_reports_server_errors() {
+        let repo = test_server::spawn("https://example.com").await;
+        *repo.failing.lock().unwrap() = true;
+        let client = crate::http::client_builder().no_proxy().build().unwrap();
+        let uri = PublicationUri::parse(test_server::URI).unwrap();
+
+        let result = fetch_publication(&client, &repo.config, &uri).await;
+        assert!(matches!(
+            result,
+            Err(AtprotoError::Http { status: 502, .. })
+        ));
     }
 
     #[test]

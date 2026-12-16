@@ -882,6 +882,31 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn create_adds_a_publication_with_its_documents() {
+        let db = test_db().await;
+        let repo = crate::atproto::test_server::spawn("https://example.com/blog").await;
+        repo.add_document("d1", "/hello", "Hello");
+        let client = crate::http::client_builder().no_proxy().build().unwrap();
+
+        let feed = create_feed_with_articles(
+            &db,
+            &client,
+            &repo.config,
+            crate::atproto::test_server::URI,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(feed.name, "Test Publication");
+        assert_eq!(feed.url, crate::atproto::test_server::URI);
+        assert_eq!(feed.display_url, "https://example.com/blog");
+        let articles = database::list_all_articles(&db).await.unwrap();
+        assert_eq!(articles.len(), 1);
+        assert_eq!(articles[0].url, "https://example.com/blog/hello");
+        assert_eq!(articles[0].title.as_deref(), Some("Hello"));
+    }
+
     #[test]
     fn rss_poll_hints_are_parsed() {
         let xml = r#"<rss version="2.0"><channel>
