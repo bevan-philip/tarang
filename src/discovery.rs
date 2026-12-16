@@ -103,6 +103,12 @@ pub async fn resolve_feed_url(
     config: &DiscoveryConfig,
     url: &str,
 ) -> Result<Discovered, DiscoveryError> {
+    if url.starts_with("at://") {
+        return Ok(Discovered {
+            url: url.to_string(),
+            response: None,
+        });
+    }
     let response = crate::http::get(http, url, Default::default())
         .await
         .map_err(|source| DiscoveryError::Fetch {
@@ -363,6 +369,18 @@ mod tests {
         assert!(result.response.is_some());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn at_uri_is_passed_through_without_fetching() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let uri = "at://did:plc:abc123/site.standard.publication/3lwafzkjqm25s";
+
+        let result = resolve_feed_url(&client, &DiscoveryConfig::default(), uri)
+            .await
+            .unwrap();
+        assert_eq!(result.url, uri);
+        assert!(result.response.is_none());
     }
 
     #[tokio::test]

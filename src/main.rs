@@ -21,6 +21,7 @@ async fn main() {
     let sync_db = db.clone();
     let sync_http = http.clone();
     let sync_interval = config.sync.poll_interval();
+    let sync_atproto = config.atproto.clone();
 
     let backup_enabled = config.backup.enabled;
     let backup_every_n_polls = config.backup.every_n_polls;
@@ -32,7 +33,7 @@ async fn main() {
         let mut polls_since_backup: u32 = 0;
         loop {
             interval.tick().await;
-            match sync::sync_feeds_now(&sync_db, &sync_http).await {
+            match sync::sync_feeds_now(&sync_db, &sync_http, &sync_atproto).await {
                 Ok(summary) if summary.failed > 0 => {
                     tracing::warn!(
                         succeeded = summary.succeeded,
@@ -60,6 +61,7 @@ async fn main() {
         db,
         http,
         discovery: config.discovery,
+        atproto: config.atproto,
     });
 
     let bind_addr = config.server.bind_addr();

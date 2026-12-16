@@ -65,6 +65,7 @@ pub async fn post_feed(
         db,
         http,
         discovery,
+        atproto,
     }): State<AppState>,
     Json(payload): Json<PostFeedReq>,
 ) -> Result<Json<PostFeedResp>, AppError> {
@@ -79,6 +80,7 @@ pub async fn post_feed(
     let feed = create_feed_with_articles(
         &db,
         &http,
+        &atproto,
         &url,
         FeedOptions {
             name: payload.name,
@@ -171,6 +173,7 @@ mod tests {
             },
             http: reqwest::Client::new(),
             discovery: Default::default(),
+            atproto: Default::default(),
         }
     }
 

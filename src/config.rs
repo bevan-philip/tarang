@@ -24,6 +24,7 @@ pub struct Config {
     pub sync: SyncConfig,
     pub backup: BackupConfig,
     pub discovery: DiscoveryConfig,
+    pub atproto: AtprotoConfig,
 }
 
 impl Config {
@@ -166,6 +167,21 @@ pub struct DiscoveryConfig {
     pub youtube_exclude_shorts: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AtprotoConfig {
+    /// The PLC directory that did:plc identities are resolved against.
+    pub plc_directory: String,
+}
+
+impl Default for AtprotoConfig {
+    fn default() -> Self {
+        AtprotoConfig {
+            plc_directory: "https://plc.directory".to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +195,7 @@ mod tests {
         assert_eq!(config.sync.poll_interval_secs, 300);
         assert!(!config.backup.enabled);
         assert!(!config.discovery.youtube_exclude_shorts);
+        assert_eq!(config.atproto.plc_directory, "https://plc.directory");
     }
 
     #[test]

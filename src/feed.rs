@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::atproto::{self, AtprotoError, PublicationUri};
+use crate::config::AtprotoConfig;
 use crate::database;
 use crate::database::Db;
 use crate::database::DbError;
@@ -26,6 +28,8 @@ pub enum FeedError {
     #[error("feed request failed: {}", poll::http_error_message(*status, body))]
     Http { status: u16, body: String },
     #[error(transparent)]
+    Atproto(#[from] AtprotoError),
+    #[error(transparent)]
     Db(#[from] DbError),
 }
 
@@ -46,6 +50,12 @@ pub fn check_url(url: &str) -> FeedResult<()> {
         })
     };
     // The url crate always escapes these, so they only appear in pasted text.
+    if url.starts_with("at://") {
+        return match PublicationUri::parse(url) {
+            Ok(_) => Ok(()),
+            Err(reason) => invalid(reason),
+        };
+    }
     if url
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || "\"<>".contains(c))
@@ -75,11 +85,12 @@ pub struct FeedOptions {
 pub async fn create_feed_with_articles(
     db: &Db,
     client: &reqwest::Client,
+    atproto: &AtprotoConfig,
     url: &str,
     options: FeedOptions,
 ) -> FeedResult<database::Feed> {
     check_url(url)?;
-    let fetched = fetch_feed(client, url, options.response).await?;
+    let fetched = fetch_feed(client, atproto, url, options.response).await?;
     let name = options
         .name
         .or(fetched.title)
@@ -115,6 +126,7 @@ pub async fn create_feed_with_articles(
 
 pub async fn bulk_feeds(
     client: &reqwest::Client,
+    atproto: &AtprotoConfig,
     feeds: Vec<crate::opml::ImportedFeed>,
 ) -> FeedResult<HashMap<crate::opml::ImportedFeed, FetchedFeed>> {
     // Feeds on one host are fetched one after the other; hosts in parallel.
@@ -122,7 +134,7 @@ pub async fn bulk_feeds(
         .map(|group| async move {
             let mut results = Vec::with_capacity(group.len());
             for feed in group {
-                let fetched = fetch_feed(client, &feed.url, None).await;
+                let fetched = fetch_feed(client, atproto, &feed.url, None).await;
                 results.push(fetched.map(|fetched| (feed, fetched)));
             }
             results
@@ -137,9 +149,10 @@ pub async fn bulk_feeds(
 pub async fn import_opml_feeds(
     db: &Db,
     http: &reqwest::Client,
+    atproto: &AtprotoConfig,
     feeds: Vec<crate::opml::ImportedFeed>,
 ) -> FeedResult<()> {
-    let bulk_fetch = bulk_feeds(http, feeds).await?;
+    let bulk_fetch = bulk_feeds(http, atproto, feeds).await?;
 
     let mut category_map: std::collections::HashMap<String, i64> =
         database::list_categories(db, database::FeedScope::All)
@@ -316,9 +329,21 @@ pub struct FetchedFeed {
 
 pub async fn fetch_feed(
     client: &reqwest::Client,
+    atproto: &AtprotoConfig,
     url: &str,
     response: Option<http::Response>,
 ) -> FeedResult<FetchedFeed> {
+    if let Ok(uri) = PublicationUri::parse(url) {
+        let parsed = atproto::fetch_publication(client, atproto, &uri).await?;
+        log_skipped(&parsed.skipped);
+        return Ok(FetchedFeed {
+            title: parsed.title,
+            link: parsed.link,
+            articles: parsed.articles,
+            validators: Validators::default(),
+            hints: parsed.hints,
+        });
+    }
     let response = match response {
         Some(response) => response,
         None => http::get(client, url, Default::default()).await?,
@@ -653,7 +678,9 @@ mod tests {
             },
         ];
 
-        import_opml_feeds(&db, &client, feeds).await.unwrap();
+        import_opml_feeds(&db, &client, &Default::default(), feeds)
+            .await
+            .unwrap();
 
         let categories = database::list_categories(&db, database::FeedScope::All)
             .await
@@ -691,7 +718,9 @@ mod tests {
             },
         ];
 
-        import_opml_feeds(&db, &client, feeds).await.unwrap();
+        import_opml_feeds(&db, &client, &Default::default(), feeds)
+            .await
+            .unwrap();
 
         let categories = database::list_categories(&db, database::FeedScope::All)
             .await
@@ -723,7 +752,7 @@ mod tests {
             },
         ];
 
-        let result = import_opml_feeds(&db, &client, feeds).await;
+        let result = import_opml_feeds(&db, &client, &Default::default(), feeds).await;
         assert!(result.is_err());
 
         // Feeds are fetched concurrently up front via bulk_feeds, which
@@ -763,6 +792,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn check_url_accepts_publication_at_uris_only() {
+        assert!(check_url("at://did:plc:abc123/site.standard.publication/3lwafzkjqm25s").is_ok());
+        for url in [
+            "at://alice.example.com/site.standard.publication/3lwafzkjqm25s",
+            "at://did:plc:abc123/site.standard.document/3lwafzkjqm25s",
+            "at://did:plc:abc123",
+        ] {
+            assert!(
+                matches!(check_url(url), Err(FeedError::InvalidUrl { .. })),
+                "{url:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn create_rejects_error_status_with_body_and_adds_nothing() {
         use axum::{Router, http::StatusCode, routing::get};
@@ -777,9 +821,14 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let result =
-            create_feed_with_articles(&db, &client, &format!("{base}/feed"), Default::default())
-                .await;
+        let result = create_feed_with_articles(
+            &db,
+            &client,
+            &Default::default(),
+            &format!("{base}/feed"),
+            Default::default(),
+        )
+        .await;
         let Err(err @ FeedError::Http { status: 403, .. }) = result else {
             panic!("expected an HTTP error");
         };
@@ -812,10 +861,15 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let before = crate::sync::unix_now();
-        let feed =
-            create_feed_with_articles(&db, &client, &format!("{base}/feed"), Default::default())
-                .await
-                .unwrap();
+        let feed = create_feed_with_articles(
+            &db,
+            &client,
+            &Default::default(),
+            &format!("{base}/feed"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let stored = database::list_feed(&db, feed.pk).await.unwrap().unwrap();
         assert_eq!(stored.etag.as_deref(), Some("\"v1\""));
         assert!(stored.next_poll_at.unwrap() >= before + stored.refresh_interval);

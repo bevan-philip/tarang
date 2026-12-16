@@ -4,6 +4,7 @@ use reqwest::header::{
     RETRY_AFTER,
 };
 
+use crate::atproto::AtprotoError;
 use crate::database::Feed;
 use crate::feed::{ParsedFeedResult, parse_feed};
 use crate::http::{Redirect, Response};
@@ -139,6 +140,26 @@ pub fn interpret(response: &Result<Response, String>, now: i64) -> Outcome {
         moved_to: permanent_target(&response.redirects),
         redirected_to: temporary_target(&response.redirects),
     }
+}
+
+// AT Protocol servers send no validators or caching hints, and a
+// publication's address never redirects.
+pub fn interpret_publication(result: Result<ParsedFeedResult, AtprotoError>) -> Outcome {
+    match result {
+        Ok(feed) => Fetch::Updated {
+            validators: Validators::default(),
+            max_age: None,
+            feed,
+        },
+        Err(AtprotoError::Http { status, body, .. }) => Fetch::HttpError {
+            status,
+            retry_after: None,
+            body,
+        },
+        Err(e @ AtprotoError::Request { .. }) => Fetch::RequestError(e.to_string()),
+        Err(e @ AtprotoError::Invalid(_)) => Fetch::NotAFeed(e.to_string()),
+    }
+    .into()
 }
 
 // The leading run of 301/308 hops is a permanent move; anything after a

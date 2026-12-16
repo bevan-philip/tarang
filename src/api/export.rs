@@ -13,14 +13,16 @@ use crate::{
 };
 
 pub async fn upload_opml(
-    State(AppState { db, http, .. }): State<AppState>,
+    State(AppState {
+        db, http, atproto, ..
+    }): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<StatusCode, AppError> {
     while let Some(field) = multipart.next_field().await? {
         let opml_bytes = field.bytes().await?;
         let opml_str = str::from_utf8(&opml_bytes)?;
         let feeds = opml::parse_opml(opml_str)?;
-        feed::import_opml_feeds(&db, &http, feeds).await?;
+        feed::import_opml_feeds(&db, &http, &atproto, feeds).await?;
     }
 
     Ok(StatusCode::CREATED)
@@ -61,6 +63,7 @@ mod tests {
             },
             http: reqwest::Client::new(),
             discovery: Default::default(),
+            atproto: Default::default(),
         }
     }
 
