@@ -1,3 +1,5 @@
+use crate::atproto::{self, PublicationUri};
+use crate::config::AtprotoConfig;
 use crate::database::{
     self, Db, DbError, DbResult, Feed, list_feeds_due_for_refresh_at, record_poll,
 };
@@ -14,7 +16,12 @@ pub struct SyncSummary {
     pub failed: u32,
 }
 
-pub async fn sync_feeds_at(db: &Db, client: &reqwest::Client, now: i64) -> DbResult<SyncSummary> {
+pub async fn sync_feeds_at(
+    db: &Db,
+    client: &reqwest::Client,
+    atproto: &AtprotoConfig,
+    now: i64,
+) -> DbResult<SyncSummary> {
     let feeds = list_feeds_due_for_refresh_at(db, now).await?;
     let filters = Arc::new(filter::load_compiled_filters(db).await?);
 
@@ -26,7 +33,7 @@ pub async fn sync_feeds_at(db: &Db, client: &reqwest::Client, now: i64) -> DbRes
                 async move {
                     let mut results = Vec::with_capacity(group.len());
                     for feed in group {
-                        let result = poll_feed(db, client, &feed, &filters, now).await;
+                        let result = poll_feed(db, client, atproto, &feed, &filters, now).await;
                         results.push((feed, result));
                     }
                     results
@@ -59,15 +66,23 @@ pub async fn sync_feeds_at(db: &Db, client: &reqwest::Client, now: i64) -> DbRes
 async fn poll_feed(
     db: &Db,
     client: &reqwest::Client,
+    atproto: &AtprotoConfig,
     feed: &Feed,
     filters: &[CompiledFilter],
     now: i64,
 ) -> DbResult<Option<String>> {
-    let headers = Validators::of(feed).request_headers();
-    let response = http::get(client, &feed.url, headers)
-        .await
-        .map_err(|e| http::describe_error(&e));
-    let outcome = poll::interpret(&response, now);
+    let outcome = match PublicationUri::parse(&feed.url) {
+        Ok(uri) => {
+            poll::interpret_publication(atproto::fetch_publication(client, atproto, &uri).await)
+        }
+        Err(_) => {
+            let headers = Validators::of(feed).request_headers();
+            let response = http::get(client, &feed.url, headers)
+                .await
+                .map_err(|e| http::describe_error(&e));
+            poll::interpret(&response, now)
+        }
+    };
 
     let moved_to_taken = match &outcome.moved_to {
         Some(url) => database::get_feed_by_url(db, url)
@@ -111,8 +126,12 @@ pub fn unix_now() -> i64 {
 }
 
 /// Real-clock convenience wrapper for main.rs.
-pub async fn sync_feeds_now(db: &Db, client: &reqwest::Client) -> DbResult<SyncSummary> {
-    sync_feeds_at(db, client, unix_now()).await
+pub async fn sync_feeds_now(
+    db: &Db,
+    client: &reqwest::Client,
+    atproto: &AtprotoConfig,
+) -> DbResult<SyncSummary> {
+    sync_feeds_at(db, client, atproto, unix_now()).await
 }
 
 #[cfg(test)]
@@ -166,6 +185,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn publication_poll_stores_new_documents_and_backs_off_on_errors() {
+        use crate::atproto::test_server;
+
+        let db = test_db().await;
+        let repo = test_server::spawn("https://example.com").await;
+        repo.add_document("d1", "/one", "One");
+        let feed = add_feed(&db, test_server::URI).await;
+
+        let summary = sync_feeds_at(&db, &client(), &repo.config, 1000)
+            .await
+            .unwrap();
+        assert_eq!(summary.succeeded, 1);
+        repo.add_document("d2", "/two", "Two");
+        sync_feeds_at(&db, &client(), &repo.config, 1000 + 7200)
+            .await
+            .unwrap();
+        let mut urls: Vec<String> = database::list_all_articles(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.url)
+            .collect();
+        urls.sort();
+        assert_eq!(urls, ["https://example.com/one", "https://example.com/two"]);
+
+        *repo.failing.lock().unwrap() = true;
+        let summary = sync_feeds_at(&db, &client(), &repo.config, 1000 + 2 * 7200)
+            .await
+            .unwrap();
+        assert_eq!(summary.failed, 1);
+        let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
+        assert_eq!(stored.failure_count, 1);
+        assert!(stored.last_error.unwrap().contains("upstream down"));
+    }
+
     async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         use axum::{Router, routing::get};
 
@@ -208,7 +263,9 @@ mod tests {
         .await
         .unwrap();
 
-        let summary = sync_feeds_at(&db, &client, 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client, &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.succeeded, 1);
         assert_eq!(summary.failed, 0);
 
@@ -253,7 +310,9 @@ mod tests {
         .await
         .unwrap();
 
-        let summary = sync_feeds_at(&db, &client, 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client, &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.succeeded, 1);
         assert_eq!(summary.failed, 1);
 
@@ -294,7 +353,9 @@ mod tests {
             .await
             .unwrap();
 
-        let summary = sync_feeds_at(&db, &client, 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client, &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.succeeded, 0);
         assert_eq!(summary.failed, 0);
 
@@ -336,7 +397,9 @@ mod tests {
         let (base, server) = serve(app).await;
         let feed = add_feed(&db, &format!("{base}/feed")).await;
 
-        let first = sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        let first = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(first.succeeded, 1);
         let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
         assert_eq!(stored.etag.as_deref(), Some("\"v1\""));
@@ -345,7 +408,9 @@ mod tests {
             Some("Mon, 01 Jan 2026 00:00:00 GMT")
         );
 
-        let second = sync_feeds_at(&db, &client(), 1000 + 7200).await.unwrap();
+        let second = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000 + 7200)
+            .await
+            .unwrap();
         assert_eq!(second.succeeded, 1);
         let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
         assert_eq!(stored.last_refresh, Some(1000 + 7200));
@@ -369,7 +434,9 @@ mod tests {
         .await
         .unwrap();
 
-        let summary = sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.failed, 1);
 
         let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
@@ -412,7 +479,9 @@ mod tests {
             .await
             .unwrap();
 
-        let summary = sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.failed, 1);
         let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
         assert_eq!(
@@ -433,11 +502,15 @@ mod tests {
         let (base, server) = serve(app).await;
         let feed = add_feed(&db, &format!("{base}/feed")).await;
 
-        sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         let stored = list_feed(&db, feed.pk).await.unwrap().unwrap();
         assert!(stored.disabled);
 
-        let later = sync_feeds_at(&db, &client(), i64::MAX / 2).await.unwrap();
+        let later = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), i64::MAX / 2)
+            .await
+            .unwrap();
         assert_eq!(later.succeeded + later.failed, 0);
 
         crate::database::set_feed_disabled(&db, feed.pk, false)
@@ -468,7 +541,9 @@ mod tests {
         let moved = add_feed(&db, &format!("{base}/old")).await;
         let temp = add_feed(&db, &format!("{base}/temp")).await;
 
-        let summary = sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.succeeded, 2);
 
         let moved = list_feed(&db, moved.pk).await.unwrap().unwrap();
@@ -499,7 +574,9 @@ mod tests {
             .await
             .unwrap();
 
-        sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
 
         let old = list_feed(&db, old.pk).await.unwrap().unwrap();
         assert!(old.disabled);
@@ -532,7 +609,9 @@ mod tests {
         let (base, server) = serve(app).await;
         let feed = add_feed(&db, &format!("{base}/a")).await;
 
-        let summary = sync_feeds_at(&db, &client(), 1000).await.unwrap();
+        let summary = sync_feeds_at(&db, &client(), &AtprotoConfig::default(), 1000)
+            .await
+            .unwrap();
         assert_eq!(summary.succeeded, 1);
 
         let feed = list_feed(&db, feed.pk).await.unwrap().unwrap();

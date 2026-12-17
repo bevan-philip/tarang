@@ -18,6 +18,7 @@ use std::sync::Arc;
 use tower_http::{compression::CompressionLayer, cors::CorsLayer};
 
 pub mod api;
+pub mod atproto;
 pub mod backup;
 pub mod config;
 pub mod database;
@@ -35,6 +36,7 @@ pub struct AppState {
     pub db: Db,
     pub http: reqwest::Client,
     pub discovery: config::DiscoveryConfig,
+    pub atproto: config::AtprotoConfig,
 }
 
 pub fn build_app(state: AppState) -> Router {

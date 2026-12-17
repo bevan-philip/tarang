@@ -77,7 +77,9 @@ pub async fn subscription_list(
 }
 
 pub async fn subscription_quickadd(
-    State(AppState { db, http, .. }): State<AppState>,
+    State(AppState {
+        db, http, atproto, ..
+    }): State<AppState>,
     params: MergedParams,
 ) -> Result<Json<QuickAddResponse>, GReaderError> {
     let url = params
@@ -87,7 +89,9 @@ pub async fn subscription_quickadd(
     // Real clients quickadd defensively and expect a normal response on
     // "already subscribed," not a 409 — so fall back to a lookup instead
     // of surfacing the conflict.
-    let feed = match create_feed_with_articles(&db, &http, url, FeedOptions::default()).await {
+    let feed = match create_feed_with_articles(&db, &http, &atproto, url, FeedOptions::default())
+        .await
+    {
         Ok(feed) => feed,
         Err(FeedError::Db(DbError::AlreadyExists(_))) => crate::database::get_feed_by_url(&db, url)
             .await?
@@ -111,7 +115,9 @@ async fn get_or_create_category_pk(db: &Db, label: &str) -> Result<i64, GReaderE
 }
 
 pub async fn subscription_edit(
-    State(AppState { db, http, .. }): State<AppState>,
+    State(AppState {
+        db, http, atproto, ..
+    }): State<AppState>,
     params: MergedParams,
 ) -> Result<&'static str, GReaderError> {
     let action = params
@@ -143,6 +149,7 @@ pub async fn subscription_edit(
             match create_feed_with_articles(
                 &db,
                 &http,
+                &atproto,
                 &url,
                 FeedOptions {
                     name: title,
@@ -264,6 +271,7 @@ mod tests {
             },
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             discovery: Default::default(),
+            atproto: Default::default(),
         }
     }
 
@@ -370,6 +378,7 @@ mod tests {
         crate::feed::create_feed_with_articles(
             &state.db,
             &state.http,
+            &state.atproto,
             &url,
             crate::feed::FeedOptions::default(),
         )

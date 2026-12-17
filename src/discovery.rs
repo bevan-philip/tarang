@@ -2,6 +2,7 @@ use regex::Regex;
 use reqwest::Url;
 use scraper::{Html, Selector};
 
+use crate::atproto::PublicationUri;
 use crate::config::DiscoveryConfig;
 use crate::feed;
 
@@ -65,6 +66,30 @@ fn find_alternate_feed_link(html: &str, base: &Url) -> Option<String> {
     None
 }
 
+fn find_publication_link(html: &str) -> Option<String> {
+    let document = Html::parse_document(html);
+    let selector = Selector::parse(r#"link[rel~="site.standard.publication"]"#).ok()?;
+    document
+        .select(&selector)
+        .filter_map(|link| link.value().attr("href"))
+        .find(|href| PublicationUri::parse(href).is_ok())
+        .map(str::to_string)
+}
+
+// A publication at https://example.com/blog verifies at
+// https://example.com/.well-known/site.standard.publication/blog.
+fn publication_well_known_url(page: &Url) -> Url {
+    let mut url = page.clone();
+    let well_known = match page.path().trim_matches('/') {
+        "" => "/.well-known/site.standard.publication".to_string(),
+        path => format!("/.well-known/site.standard.publication/{path}"),
+    };
+    url.set_path(&well_known);
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
 fn resolve_from_fetched_page(
     original_url: &str,
     final_url: &Url,
@@ -87,9 +112,24 @@ fn resolve_from_fetched_page(
         ));
     }
 
-    find_alternate_feed_link(body, final_url).ok_or_else(|| DiscoveryError::NotFound {
-        url: original_url.to_string(),
-    })
+    // A page's RSS or Atom feed is preferred to its standard.site publication.
+    find_alternate_feed_link(body, final_url)
+        .or_else(|| find_publication_link(body))
+        .ok_or_else(|| DiscoveryError::NotFound {
+            url: original_url.to_string(),
+        })
+}
+
+// A publication's site serves its at:// URI at a well-known path, so a page
+// with no <link> to a feed can still be one.
+async fn fetch_publication_well_known(http: &reqwest::Client, page: &Url) -> Option<String> {
+    let url = publication_well_known_url(page);
+    let response = crate::http::get(http, url.as_str(), Default::default())
+        .await
+        .ok()?;
+    let body = String::from_utf8_lossy(&response.body);
+    let uri = body.trim();
+    (response.status == 200 && PublicationUri::parse(uri).is_ok()).then(|| uri.to_string())
 }
 
 pub struct Discovered {
@@ -103,6 +143,12 @@ pub async fn resolve_feed_url(
     config: &DiscoveryConfig,
     url: &str,
 ) -> Result<Discovered, DiscoveryError> {
+    if url.starts_with("at://") {
+        return Ok(Discovered {
+            url: url.to_string(),
+            response: None,
+        });
+    }
     let response = crate::http::get(http, url, Default::default())
         .await
         .map_err(|source| DiscoveryError::Fetch {
@@ -117,7 +163,14 @@ pub async fn resolve_feed_url(
         });
     }
     let body = String::from_utf8_lossy(&response.body);
-    let feed_url = resolve_from_fetched_page(url, &response.url, &body, config)?;
+    let feed_url = match resolve_from_fetched_page(url, &response.url, &body, config) {
+        Err(not_found @ DiscoveryError::NotFound { .. }) => {
+            fetch_publication_well_known(http, &response.url)
+                .await
+                .ok_or(not_found)?
+        }
+        result => result?,
+    };
 
     let response = (feed_url == url).then_some(response);
     Ok(Discovered {
@@ -325,6 +378,105 @@ mod tests {
         assert!(matches!(result, Err(DiscoveryError::NotFound { .. })));
     }
 
+    const PUBLICATION: &str = "at://did:plc:abc123/site.standard.publication/3lwafzkjqm25s";
+
+    #[test]
+    fn resolve_from_fetched_page_finds_a_publication_link() {
+        let html = format!(
+            r#"<html><head>
+            <link rel="site.standard.document" href="at://did:plc:abc123/site.standard.document/3x">
+            <link rel="site.standard.publication" href="{PUBLICATION}">
+        </head></html>"#
+        );
+        let final_url = url("https://example.com/post");
+        let result = resolve_from_fetched_page(
+            "https://example.com/post",
+            &final_url,
+            &html,
+            &DiscoveryConfig::default(),
+        );
+        assert_eq!(result.unwrap(), PUBLICATION);
+    }
+
+    #[test]
+    fn resolve_from_fetched_page_prefers_a_feed_to_a_publication() {
+        let html = format!(
+            r#"<html><head>
+            <link rel="site.standard.publication" href="{PUBLICATION}">
+            <link rel="alternate" type="application/rss+xml" href="/feed.xml">
+        </head></html>"#
+        );
+        let final_url = url("https://example.com/");
+        let result = resolve_from_fetched_page(
+            "https://example.com/",
+            &final_url,
+            &html,
+            &DiscoveryConfig::default(),
+        );
+        assert_eq!(result.unwrap(), "https://example.com/feed.xml");
+    }
+
+    #[test]
+    fn publication_link_must_be_a_publication_uri() {
+        let html = r#"<link rel="site.standard.publication" href="https://example.com">"#;
+        assert_eq!(find_publication_link(html), None);
+    }
+
+    #[test]
+    fn well_known_url_follows_the_page_path() {
+        assert_eq!(
+            publication_well_known_url(&url("https://example.com")).as_str(),
+            "https://example.com/.well-known/site.standard.publication"
+        );
+        assert_eq!(
+            publication_well_known_url(&url("https://example.com/blog/?page=2#top")).as_str(),
+            "https://example.com/.well-known/site.standard.publication/blog"
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_found_at_the_well_known_path() {
+        use axum::{Router, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/blog",
+                get(|| async { axum::response::Html("<html></html>") }),
+            )
+            .route(
+                "/.well-known/site.standard.publication/blog",
+                get(|| async { format!("{PUBLICATION}\n") }),
+            )
+            .route(
+                "/other",
+                get(|| async { axum::response::Html("<html></html>") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let found = resolve_feed_url(
+            &client,
+            &DiscoveryConfig::default(),
+            &format!("{base}/blog"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.url, PUBLICATION);
+        assert!(found.response.is_none());
+
+        let missing = resolve_feed_url(
+            &client,
+            &DiscoveryConfig::default(),
+            &format!("{base}/other"),
+        )
+        .await;
+        assert!(matches!(missing, Err(DiscoveryError::NotFound { .. })));
+
+        server.abort();
+    }
+
     async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         use axum::{Router, routing::get};
 
@@ -363,6 +515,18 @@ mod tests {
         assert!(result.response.is_some());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn at_uri_is_passed_through_without_fetching() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let uri = "at://did:plc:abc123/site.standard.publication/3lwafzkjqm25s";
+
+        let result = resolve_feed_url(&client, &DiscoveryConfig::default(), uri)
+            .await
+            .unwrap();
+        assert_eq!(result.url, uri);
+        assert!(result.response.is_none());
     }
 
     #[tokio::test]

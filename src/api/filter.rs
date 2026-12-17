@@ -172,6 +172,7 @@ mod tests {
             },
             http: reqwest::Client::new(),
             discovery: Default::default(),
+            atproto: Default::default(),
         }
     }
 

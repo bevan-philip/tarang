@@ -4,6 +4,7 @@ use reqwest::header::{
     RETRY_AFTER,
 };
 
+use crate::atproto::{AtprotoError, PublicationUri};
 use crate::database::Feed;
 use crate::feed::{ParsedFeedResult, parse_feed};
 use crate::http::{Redirect, Response};
@@ -139,6 +140,26 @@ pub fn interpret(response: &Result<Response, String>, now: i64) -> Outcome {
         moved_to: permanent_target(&response.redirects),
         redirected_to: temporary_target(&response.redirects),
     }
+}
+
+// AT Protocol servers send no validators or caching hints, and a
+// publication's address never redirects.
+pub fn interpret_publication(result: Result<ParsedFeedResult, AtprotoError>) -> Outcome {
+    match result {
+        Ok(feed) => Fetch::Updated {
+            validators: Validators::default(),
+            max_age: None,
+            feed,
+        },
+        Err(AtprotoError::Http { status, body, .. }) => Fetch::HttpError {
+            status,
+            retry_after: None,
+            body,
+        },
+        Err(e @ AtprotoError::Request { .. }) => Fetch::RequestError(e.to_string()),
+        Err(e @ AtprotoError::Invalid(_)) => Fetch::NotAFeed(e.to_string()),
+    }
+    .into()
 }
 
 // The leading run of 301/308 hops is a permanent move; anything after a
@@ -381,14 +402,19 @@ pub fn http_error_message(status: u16, body: &str) -> String {
     }
 }
 
-// Items are grouped by the host of their URL, keeping their order.
+// Items are grouped by the host of their URL, keeping their order. A
+// publication's host isn't known until its owner's DID is resolved, so
+// publications are grouped by owner.
 pub fn group_by_host<T>(items: Vec<T>, url: impl Fn(&T) -> &str) -> Vec<Vec<T>> {
     let mut groups: Vec<(String, Vec<T>)> = Vec::new();
     for item in items {
-        let host = reqwest::Url::parse(url(&item))
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .unwrap_or_default();
+        let host = match PublicationUri::parse(url(&item)) {
+            Ok(uri) => uri.did,
+            Err(_) => reqwest::Url::parse(url(&item))
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_default(),
+        };
         match groups.iter_mut().find(|(h, _)| *h == host) {
             Some((_, group)) => group.push(item),
             None => groups.push((host, vec![item])),
@@ -833,12 +859,18 @@ mod tests {
             with_url(2, "https://b.example/feed"),
             with_url(3, "https://a.example/other"),
             with_url(4, "https://c.example/feed"),
+            with_url(5, "at://did:plc:one/site.standard.publication/a"),
+            with_url(6, "at://did:plc:two/site.standard.publication/a"),
+            with_url(7, "at://did:plc:one/site.standard.publication/b"),
         ];
         let groups: Vec<Vec<i64>> = group_by_host(feeds, |f| &f.url)
             .into_iter()
             .map(|g| g.into_iter().map(|f| f.pk).collect())
             .collect();
-        assert_eq!(groups, vec![vec![1, 3], vec![2], vec![4]]);
+        assert_eq!(
+            groups,
+            vec![vec![1, 3], vec![2], vec![4], vec![5, 7], vec![6]]
+        );
     }
 
     #[test]
