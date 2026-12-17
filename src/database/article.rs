@@ -1,5 +1,5 @@
-use super::{Db, DbResult, FeedScope, clear_matches_for_articles, record_filter_matches};
-use crate::filter::CompiledFilter;
+use super::{Db, DbResult, FeedScope};
+use crate::filter::{self, CompiledFilter};
 use chrono::Utc;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -72,6 +72,52 @@ pub async fn create_articles(
     record_filter_matches(db, &inserted, filters).await?;
 
     Ok(inserted)
+}
+
+async fn clear_matches_for_articles(db: &Db, article_pks: &[i64]) -> DbResult<()> {
+    if article_pks.is_empty() {
+        return Ok(());
+    }
+
+    let mut qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("DELETE FROM article_filter_match WHERE article IN (");
+
+    let mut separated = qb.separated(", ");
+    for pk in article_pks {
+        separated.push_bind(pk);
+    }
+    qb.push(")");
+
+    qb.build().execute(&db.write).await?;
+
+    Ok(())
+}
+
+pub async fn record_filter_matches(
+    db: &Db,
+    articles: &[Article],
+    filters: &[CompiledFilter],
+) -> DbResult<()> {
+    if articles.is_empty() || filters.is_empty() {
+        return Ok(());
+    }
+
+    let pairs = filter::compute_filter_matches(articles, filters);
+
+    if pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("INSERT OR IGNORE INTO article_filter_match (article, filter) ");
+
+    qb.push_values(pairs, |mut b, (article_pk, filter_pk)| {
+        b.push_bind(article_pk).push_bind(filter_pk);
+    });
+
+    qb.build().execute(&db.write).await?;
+
+    Ok(())
 }
 
 pub async fn list_all_articles(db: &Db) -> DbResult<Vec<Article>> {
