@@ -2,8 +2,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::AtprotoConfig;
-use crate::database::ParsedArticle;
-use crate::feed::{ParsedFeedResult, SkipReason};
+use crate::feed::{ParsedArticle, ParsedFeedResult, SkipReason};
 use crate::http;
 
 pub const PUBLICATION: &str = "site.standard.publication";

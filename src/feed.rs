@@ -1,6 +1,5 @@
-use crate::database::ParsedArticle;
 use crate::poll::FeedHints;
-use chrono::Weekday;
+use chrono::{Utc, Weekday};
 use quick_xml::events::Event;
 
 use feed_rs::{model::Entry, model::Feed as ParsedFeed, parser};
@@ -11,6 +10,15 @@ pub enum ParseError {
     Feed(#[from] feed_rs::parser::ParseFeedError),
     #[error("feed has no link to its website")]
     MissingLink,
+}
+
+pub struct ParsedArticle {
+    pub url: String,
+    pub guid: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub summary: Option<String>,
+    pub published_at: chrono::DateTime<Utc>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

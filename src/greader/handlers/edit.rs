@@ -73,7 +73,8 @@ pub async fn mark_all_as_read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{Db, ParsedArticle, create_articles, create_feed};
+    use crate::database::{Db, create_articles, create_feed};
+    use crate::feed::ParsedArticle;
     use chrono::Utc;
 
     async fn test_state() -> AppState {

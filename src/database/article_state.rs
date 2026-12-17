@@ -296,7 +296,8 @@ pub async fn list_starred_articles_with_feed(db: &Db) -> DbResult<Vec<StarredArt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{ParsedArticle, create_articles, create_feed};
+    use crate::database::{create_articles, create_feed};
+    use crate::feed::ParsedArticle;
     use chrono::Utc;
 
     async fn test_db() -> Db {

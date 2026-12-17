@@ -1,6 +1,6 @@
 use super::{Db, DbResult, FeedScope};
+use crate::feed::ParsedArticle;
 use crate::filter::{self, CompiledFilter};
-use chrono::Utc;
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
@@ -16,15 +16,6 @@ pub struct Article {
     pub summary: Option<String>,
     pub published_at: Option<i64>,
     pub retrieved_at: i64,
-}
-
-pub struct ParsedArticle {
-    pub url: String,
-    pub guid: String,
-    pub title: Option<String>,
-    pub content: String,
-    pub summary: Option<String>,
-    pub published_at: chrono::DateTime<Utc>,
 }
 
 pub async fn create_articles(
@@ -413,7 +404,7 @@ mod tests {
             title: Some(title.into()),
             content: String::new(),
             summary: None,
-            published_at: Utc::now(),
+            published_at: chrono::Utc::now(),
         }
     }
 

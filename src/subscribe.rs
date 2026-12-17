@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::atproto::{self, AtprotoError, PublicationUri};
 use crate::config::AtprotoConfig;
 use crate::database::{self, Db, DbError};
-use crate::feed::{ParseError, ParsedFeedResult, log_skipped, parse_feed};
+use crate::feed::{ParseError, ParsedArticle, ParsedFeedResult, log_skipped, parse_feed};
 use crate::http;
 use crate::poll::{self, FeedHints, Validators};
 use futures::stream::{self, StreamExt};
@@ -200,7 +200,7 @@ pub async fn import_opml_feeds(
 pub struct FetchedFeed {
     pub title: Option<String>,
     pub link: String,
-    pub articles: Vec<database::ParsedArticle>,
+    pub articles: Vec<ParsedArticle>,
     pub validators: Validators,
     pub hints: FeedHints,
 }

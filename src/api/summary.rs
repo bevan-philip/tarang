@@ -63,7 +63,8 @@ pub async fn get_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{Db, ParsedArticle, create_articles, create_category, create_feed};
+    use crate::database::{Db, create_articles, create_category, create_feed};
+    use crate::feed::ParsedArticle;
     use chrono::Utc;
 
     async fn test_state() -> AppState {

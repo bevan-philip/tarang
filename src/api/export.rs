@@ -46,7 +46,8 @@ pub async fn get_export_starred_articles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{Db, ParsedArticle, create_articles, create_feed, mark_articles_starred};
+    use crate::database::{Db, create_articles, create_feed, mark_articles_starred};
+    use crate::feed::ParsedArticle;
     use chrono::Utc;
 
     async fn test_state() -> AppState {
