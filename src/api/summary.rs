@@ -65,7 +65,6 @@ mod tests {
     use super::*;
     use crate::database::{Db, create_articles, create_category, create_feed};
     use crate::feed::ParsedArticle;
-    use chrono::Utc;
 
     async fn test_state() -> AppState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -110,7 +109,7 @@ mod tests {
                 title: Some("Title".into()),
                 content: "content".into(),
                 summary: None,
-                published_at: Utc::now(),
+                published_at: "2026-01-01T00:00:00Z".parse().unwrap(),
             }],
             &[],
         )
