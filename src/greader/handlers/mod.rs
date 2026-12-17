@@ -24,13 +24,3 @@ pub(crate) async fn resolve_feed_pk(db: &Db, feed_ref: &FeedRef) -> Result<i64, 
         }
     }
 }
-
-/// Extracts label names from a set of Google Reader tag values
-/// (`user/-/label/<name>`), discarding anything that isn't a label
-/// (e.g. the read/starred state tags, which `edit-tag` handles separately).
-pub(crate) fn label_names(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .filter_map(|v| v.strip_prefix("user/-/label/").map(|s| s.to_string()))
-        .collect()
-}

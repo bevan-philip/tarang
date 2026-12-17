@@ -1,9 +1,18 @@
 use super::GReaderError;
-use super::handlers::label_names;
 use super::ids::{FeedRef, StreamId};
 
 pub(crate) const READ_TAG: &str = "user/-/state/com.google/read";
 pub(crate) const STARRED_TAG: &str = "user/-/state/com.google/starred";
+
+/// Extracts label names from a set of Google Reader tag values
+/// (`user/-/label/<name>`), discarding anything that isn't a label
+/// (e.g. the read/starred state tags, which `edit-tag` handles separately).
+fn label_names(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .filter_map(|v| v.strip_prefix("user/-/label/").map(|s| s.to_string()))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TagEditPlan {
