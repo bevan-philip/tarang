@@ -7,11 +7,10 @@ use reqwest::header::{
 use crate::atproto::{AtprotoError, PublicationUri};
 use crate::database::Feed;
 use crate::feed::{ParsedFeedResult, parse_feed};
-use crate::http::{Redirect, Response};
+use crate::http::{Redirect, Response, http_error_message};
 
 const MAX_FAILURES: i64 = 10;
 const MAX_BACKOFF_SECS: i64 = 7 * 24 * 60 * 60;
-const ERROR_BODY_CHARS: usize = 500;
 const DAY_SECS: i64 = 24 * 60 * 60;
 const MAX_JITTER_SECS: i64 = 600;
 
@@ -200,17 +199,9 @@ fn fetch(response: &Response, now: i64) -> Fetch {
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| parse_retry_after(v, now)),
-            body: error_body(&response.body),
+            body: response.error_body(),
         },
     }
-}
-
-pub fn error_body(body: &[u8]) -> String {
-    String::from_utf8_lossy(body)
-        .trim()
-        .chars()
-        .take(ERROR_BODY_CHARS)
-        .collect()
 }
 
 pub fn max_age(headers: &HeaderMap) -> Option<i64> {
@@ -391,14 +382,6 @@ pub fn next_state(feed: &Feed, outcome: &Outcome, moved_to_taken: bool, now: i64
             body,
         } => failure(http_error_message(*status, body), *retry_after, true),
         Fetch::RequestError(message) => failure(message.clone(), None, true),
-    }
-}
-
-pub fn http_error_message(status: u16, body: &str) -> String {
-    if body.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        format!("HTTP {status}: {body}")
     }
 }
 

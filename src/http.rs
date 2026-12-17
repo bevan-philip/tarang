@@ -2,6 +2,7 @@ use reqwest::header::{HeaderMap, LOCATION};
 
 const PROJECT_URL: &str = "https://github.com/bevan-philip/tarang";
 const MAX_REDIRECTS: usize = 10;
+const ERROR_BODY_CHARS: usize = 500;
 
 // Redirects are followed by `get` rather than reqwest, so that callers can
 // see each hop and act on permanent moves.
@@ -28,6 +29,24 @@ pub struct Response {
     pub headers: HeaderMap,
     pub body: Vec<u8>,
     pub redirects: Vec<Redirect>,
+}
+
+impl Response {
+    pub fn error_body(&self) -> String {
+        String::from_utf8_lossy(&self.body)
+            .trim()
+            .chars()
+            .take(ERROR_BODY_CHARS)
+            .collect()
+    }
+}
+
+pub fn http_error_message(status: u16, body: &str) -> String {
+    if body.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {body}")
+    }
 }
 
 pub async fn get(

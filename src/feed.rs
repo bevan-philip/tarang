@@ -24,7 +24,7 @@ pub enum FeedError {
     MissingLink,
     #[error("invalid feed URL {url:?}: {reason}")]
     InvalidUrl { url: String, reason: &'static str },
-    #[error("feed request failed: {}", poll::http_error_message(*status, body))]
+    #[error("feed request failed: {}", http::http_error_message(*status, body))]
     Http { status: u16, body: String },
     #[error(transparent)]
     Atproto(#[from] AtprotoError),
@@ -351,7 +351,7 @@ pub async fn fetch_feed(
     if response.status != 200 {
         return Err(FeedError::Http {
             status: response.status,
-            body: poll::error_body(&response.body),
+            body: response.error_body(),
         });
     }
     let ParsedFeedResult {

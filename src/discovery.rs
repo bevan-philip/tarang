@@ -10,7 +10,7 @@ use crate::feed;
 pub enum DiscoveryError {
     #[error("failed to fetch {url}: {source}")]
     Fetch { url: String, source: reqwest::Error },
-    #[error("failed to fetch {url}: {}", crate::poll::http_error_message(*status, body))]
+    #[error("failed to fetch {url}: {}", crate::http::http_error_message(*status, body))]
     Http {
         url: String,
         status: u16,
@@ -159,7 +159,7 @@ pub async fn resolve_feed_url(
         return Err(DiscoveryError::Http {
             url: url.to_string(),
             status: response.status,
-            body: crate::poll::error_body(&response.body),
+            body: response.error_body(),
         });
     }
     let body = String::from_utf8_lossy(&response.body);
