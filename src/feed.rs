@@ -1,4 +1,3 @@
-use crate::poll::FeedHints;
 use chrono::{Utc, Weekday};
 use quick_xml::events::Event;
 
@@ -19,6 +18,13 @@ pub struct ParsedArticle {
     pub content: String,
     pub summary: Option<String>,
     pub published_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeedHints {
+    pub ttl_secs: Option<i64>,
+    pub skip_hours: Vec<u32>,
+    pub skip_days: Vec<Weekday>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

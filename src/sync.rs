@@ -6,7 +6,7 @@ use crate::database::{
 use crate::feed::log_skipped;
 use crate::filter::CompiledFilter;
 use crate::http;
-use crate::poll::{self, Fetch, Validators};
+use crate::poll::{self, Fetch};
 use futures::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -76,7 +76,7 @@ async fn poll_feed(
             poll::interpret_publication(atproto::fetch_publication(client, atproto, &uri).await)
         }
         Err(_) => {
-            let headers = Validators::of(feed).request_headers();
+            let headers = feed.validators().request_headers();
             let response = http::get(client, &feed.url, headers)
                 .await
                 .map_err(|e| http::describe_error(&e));

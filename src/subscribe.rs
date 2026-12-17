@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use crate::atproto::{self, AtprotoError, PublicationUri};
 use crate::config::AtprotoConfig;
 use crate::database::{self, Db, DbError};
+use crate::feed::FeedHints;
 use crate::feed::{ParseError, ParsedArticle, ParsedFeedResult, log_skipped, parse_feed};
 use crate::http;
-use crate::poll::{self, FeedHints, Validators};
+use crate::http::Validators;
+use crate::poll;
 use futures::stream::{self, StreamExt};
 
 #[derive(Debug, thiserror::Error)]
