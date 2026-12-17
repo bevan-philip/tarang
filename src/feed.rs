@@ -6,7 +6,6 @@ use crate::database;
 use crate::database::Db;
 use crate::database::DbError;
 use crate::database::ParsedArticle;
-use crate::filter;
 use crate::http;
 use crate::poll::{self, FeedHints, Validators};
 use chrono::Weekday;
@@ -107,7 +106,7 @@ pub async fn create_feed_with_articles(
         options.greader_hidden,
     )
     .await?;
-    let filters = filter::load_compiled_filters(db).await?;
+    let filters = database::load_compiled_filters(db).await?;
     database::create_articles(db, feed.pk, &fetched.articles, &filters).await?;
     database::record_poll(
         db,
@@ -188,7 +187,7 @@ pub async fn import_opml_feeds(
             false,
         )
         .await?;
-        let filters = filter::load_compiled_filters(db).await?;
+        let filters = database::load_compiled_filters(db).await?;
         database::create_articles(db, db_feed.pk, &fetched.articles, &filters).await?;
         database::record_poll(
             db,

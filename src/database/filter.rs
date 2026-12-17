@@ -1,8 +1,9 @@
 use super::{Article, Db, DbResult, record_filter_matches};
-use crate::filter;
+use crate::filter::{self, CompiledFilter, EffectiveRule, MatchType};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Filter {
@@ -13,6 +14,19 @@ pub struct Filter {
     pub pattern: String,
     pub enabled: bool,
     pub created_at: i64,
+}
+
+impl Filter {
+    pub fn compile(&self, feeds: Option<HashSet<i64>>) -> Result<CompiledFilter, regex::Error> {
+        filter::compile_filter(self.pk, &self.field, &self.match_type, &self.pattern, feeds)
+    }
+
+    pub fn rule(&self) -> EffectiveRule {
+        EffectiveRule {
+            match_type: MatchType::parse(&self.match_type),
+            pattern: self.pattern.clone(),
+        }
+    }
 }
 
 pub async fn create_filter(
@@ -44,7 +58,7 @@ pub async fn create_filter(
     // compile_filter failing here should not happen in practice. This `?`
     // is defense-in-depth, not a hard contract - if it ever does fail, the
     // caller gets an ordinary error instead of a panic.
-    let compiled = filter::compile_filter(&row, feeds)?;
+    let compiled = row.compile(feeds)?;
     let articles = super::list_all_articles(db).await?;
     record_filter_matches(db, &articles, std::slice::from_ref(&compiled)).await?;
 
@@ -126,13 +140,42 @@ pub async fn update_filter(db: &Db, pk: i64, fields: UpdateFilterFields) -> DbRe
                 (!current.is_empty()).then(|| current.into_iter().collect())
             }
         };
-        let compiled = filter::compile_filter(&row, feeds)?;
+        let compiled = row.compile(feeds)?;
         clear_matches_for_filter(db, pk).await?;
         let articles = super::list_all_articles(db).await?;
         record_filter_matches(db, &articles, std::slice::from_ref(&compiled)).await?;
     }
 
     Ok(row)
+}
+
+pub async fn load_compiled_filters(db: &Db) -> DbResult<Vec<CompiledFilter>> {
+    let rows = list_filters(db).await?;
+    let pairs = list_all_filter_feed_pairs(db).await?;
+
+    let mut feeds_by_filter: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (filter_pk, feed_pk) in pairs {
+        feeds_by_filter
+            .entry(filter_pk)
+            .or_default()
+            .insert(feed_pk);
+    }
+
+    let filters = rows
+        .into_iter()
+        .filter_map(|row| {
+            let feeds = feeds_by_filter.remove(&row.pk);
+            match row.compile(feeds) {
+                Ok(filter) => Some(filter),
+                Err(err) => {
+                    tracing::warn!(filter = row.pk, error = %err, "skipping filter with invalid pattern");
+                    None
+                }
+            }
+        })
+        .collect();
+
+    Ok(filters)
 }
 
 pub async fn drop_filter(db: &Db, pk: i64) -> DbResult<()> {

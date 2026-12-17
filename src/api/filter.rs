@@ -116,7 +116,7 @@ pub async fn patch_filter(
             .await?
             .ok_or_else(|| DbError::NotFound(format!("filter {id} not found")))?;
         filter::validate_effective_rule(
-            Some(&existing),
+            Some(existing.rule()),
             payload.match_type.as_deref(),
             payload.pattern.as_deref(),
         )?;
