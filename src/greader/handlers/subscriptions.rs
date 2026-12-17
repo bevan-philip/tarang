@@ -8,7 +8,6 @@ use crate::database::{
     Category, Db, DbError, create_category, drop_category, drop_feed, get_category_by_name,
     list_categories, list_feed, list_feeds, rename_category, update_feed,
 };
-use crate::feed::{FeedError, FeedOptions, create_feed_with_articles};
 use crate::greader::GReaderError;
 use crate::greader::commands::{self, CategoryChangeIntent, SubscriptionEditCommand};
 use crate::greader::form::MergedParams;
@@ -17,6 +16,7 @@ use crate::greader::responses::{
     QuickAddResponse, Subscription, SubscriptionCategory, SubscriptionListResponse, Tag,
     TagListResponse,
 };
+use crate::subscribe::{FeedError, FeedOptions, create_feed_with_articles};
 
 pub async fn tag_list(
     State(AppState { db, .. }): State<AppState>,
@@ -375,12 +375,12 @@ mod tests {
         let (base, server) = spawn_test_feed_server().await;
         let url = format!("{base}/feed");
 
-        crate::feed::create_feed_with_articles(
+        crate::subscribe::create_feed_with_articles(
             &state.db,
             &state.http,
             &state.atproto,
             &url,
-            crate::feed::FeedOptions::default(),
+            crate::subscribe::FeedOptions::default(),
         )
         .await
         .unwrap();

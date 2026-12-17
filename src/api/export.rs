@@ -8,8 +8,8 @@ use super::AppError;
 use crate::{
     AppState,
     database::{FeedScope, StarredArticles, list_categories, list_feeds, list_starred_articles},
-    feed,
     opml::{self, export_opml},
+    subscribe,
 };
 
 pub async fn upload_opml(
@@ -22,7 +22,7 @@ pub async fn upload_opml(
         let opml_bytes = field.bytes().await?;
         let opml_str = str::from_utf8(&opml_bytes)?;
         let feeds = opml::parse_opml(opml_str)?;
-        feed::import_opml_feeds(&db, &http, &atproto, feeds).await?;
+        subscribe::import_opml_feeds(&db, &http, &atproto, feeds).await?;
     }
 
     Ok(StatusCode::CREATED)

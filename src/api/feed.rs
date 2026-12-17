@@ -15,7 +15,7 @@ use crate::{
         set_feed_disabled, update_feed,
     },
     discovery::resolve_feed_url,
-    feed::{FeedOptions, check_url, create_feed_with_articles},
+    subscribe::{FeedOptions, check_url, create_feed_with_articles},
 };
 
 #[derive(Serialize, JsonSchema)]

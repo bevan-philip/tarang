@@ -6,7 +6,7 @@ use axum::{
 };
 use std::str::Utf8Error;
 
-use crate::{database::DbError, discovery::DiscoveryError, feed::FeedError, opml::OpmlError};
+use crate::{database::DbError, discovery::DiscoveryError, opml::OpmlError, subscribe::FeedError};
 
 mod article;
 mod category;

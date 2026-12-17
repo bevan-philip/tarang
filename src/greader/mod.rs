@@ -7,7 +7,7 @@ use axum::{
 
 use crate::AppState;
 use crate::database::DbError;
-use crate::feed::FeedError;
+use crate::subscribe::FeedError;
 
 pub mod commands;
 pub mod form;
