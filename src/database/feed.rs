@@ -3,7 +3,8 @@ use crate::feed::FeedHints;
 use crate::http::Validators;
 use chrono::Weekday;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Feed {
@@ -95,6 +96,27 @@ fn skip_days_text(hints: &FeedHints) -> String {
     days.join(",")
 }
 
+// Free-form JSON a client stores with a feed, kept as the text it sent.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(try_from = "String")]
+#[schemars(transparent)]
+pub struct Metadata(String);
+
+impl TryFrom<String> for Metadata {
+    type Error = serde_json::Error;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        serde_json::from_str::<serde::de::IgnoredAny>(&text)?;
+        Ok(Metadata(text))
+    }
+}
+
+impl Metadata {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_feed(
     db: &Db,
@@ -102,12 +124,12 @@ pub async fn create_feed(
     url: &str,
     display_url: &str,
     category: Option<i64>,
-    metadata: Option<String>,
-    refresh_interval: Option<i64>,
+    metadata: Option<Metadata>,
+    refresh_interval: Option<NonZeroU32>,
     greader_hidden: bool,
 ) -> DbResult<Feed> {
-    let metadata = metadata.unwrap_or_else(|| "{}".to_string());
-    let refresh_interval = refresh_interval.unwrap_or(3600);
+    let metadata = metadata.as_ref().map_or("{}", Metadata::as_str);
+    let refresh_interval = refresh_interval.map_or(3600, |secs| i64::from(secs.get()));
 
     let feed = sqlx::query_as!(
         Feed,
@@ -274,11 +296,13 @@ pub async fn update_feed(
     pk: i64,
     name: Option<&str>,
     display_url: Option<&str>,
-    metadata: Option<&str>,
-    refresh_interval: Option<i64>,
+    metadata: Option<&Metadata>,
+    refresh_interval: Option<NonZeroU32>,
     category: Option<Option<i64>>,
     greader_hidden: Option<bool>,
 ) -> DbResult<Feed> {
+    let metadata = metadata.map(Metadata::as_str);
+    let refresh_interval = refresh_interval.map(|secs| i64::from(secs.get()));
     let category_provided = category.is_some();
     let category = category.flatten();
 

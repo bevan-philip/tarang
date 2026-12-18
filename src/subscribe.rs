@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use crate::atproto::{self, AtprotoError};
 use crate::config::AtprotoConfig;
@@ -46,8 +47,8 @@ pub fn feed_source(url: &str) -> FeedResult<FeedSource> {
 pub struct FeedOptions {
     pub name: Option<String>,
     pub category: Option<i64>,
-    pub metadata: Option<String>,
-    pub refresh_interval: Option<i64>,
+    pub metadata: Option<database::Metadata>,
+    pub refresh_interval: Option<NonZeroU32>,
     pub greader_hidden: bool,
     /// A response for `url` that was already fetched (e.g. by discovery).
     pub response: Option<http::Response>,
