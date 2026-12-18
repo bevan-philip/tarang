@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use super::AppError;
 use crate::{
     AppState,
-    database::{self, Article, DbError, Filter},
-    filter::{self, FilterField, MatchType},
+    database::{self, Article, Filter},
+    filter::{FilterField, MatchType, Rule, RulePatch},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -46,20 +46,9 @@ pub async fn post_filter(
     State(AppState { db, .. }): State<AppState>,
     Json(payload): Json<PostFilterReq>,
 ) -> Result<Json<FilterWithMatches>, AppError> {
-    // Validated here so create_filter's compile_filter() cannot observe an
-    // invalid pattern.
-    filter::validate_effective_rule(None, Some(payload.match_type), Some(&payload.pattern))?;
-
+    let rule = Rule::new(payload.field, payload.match_type, payload.pattern)?;
     let feed_pks = payload.feeds.as_deref().unwrap_or(&[]);
-    let created = database::create_filter(
-        &db,
-        &payload.name,
-        payload.field,
-        payload.match_type,
-        &payload.pattern,
-        feed_pks,
-    )
-    .await?;
+    let created = database::create_filter(&db, &payload.name, rule, feed_pks).await?;
     let feeds = database::list_filter_feed_pks(&db, created.pk).await?;
     let matched_articles = database::list_articles_matched_by_filter(&db, created.pk).await?;
 
@@ -108,27 +97,16 @@ pub async fn patch_filter(
     Path(id): Path<i64>,
     Json(payload): Json<PatchFilterReq>,
 ) -> Result<Json<FilterWithMatches>, AppError> {
-    if payload.match_type.is_some() || payload.pattern.is_some() {
-        // A client tweaking the pattern shouldn't have to resend
-        // match_type - fall back to the row's existing value.
-        let existing = database::get_filter(&db, id)
-            .await?
-            .ok_or_else(|| DbError::NotFound(format!("filter {id} not found")))?;
-        filter::validate_effective_rule(
-            Some(existing.rule()),
-            payload.match_type,
-            payload.pattern.as_deref(),
-        )?;
-    }
-
     let updated = database::update_filter(
         &db,
         id,
         database::UpdateFilterFields {
             name: payload.name,
-            field: payload.field,
-            match_type: payload.match_type,
-            pattern: payload.pattern,
+            rule: RulePatch {
+                field: payload.field,
+                match_type: payload.match_type,
+                pattern: payload.pattern,
+            },
             enabled: payload.enabled,
             feed_pks: payload.feeds,
         },
@@ -385,7 +363,13 @@ mod tests {
             }),
         )
         .await;
-        assert!(result.is_err(), "expected a clean error, not a panic");
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Db(database::DbError::InvalidPattern(_)))
+            ),
+            "expected an invalid-pattern error"
+        );
 
         let stored = database::get_filter(&state.db, created.filter.pk)
             .await
@@ -393,5 +377,33 @@ mod tests {
             .unwrap();
         assert_eq!(stored.match_type, MatchType::Contains);
         assert_eq!(stored.pattern, "(unclosed");
+    }
+
+    #[tokio::test]
+    async fn patching_pattern_alone_keeps_the_existing_match_type() {
+        let state = test_state().await;
+
+        let Json(created) = post_filter(State(state.clone()), Json(post_req(None)))
+            .await
+            .unwrap();
+
+        // "(unclosed" is not a valid regex, so this only succeeds if the
+        // stored "contains" match type is kept.
+        let Json(patched) = patch_filter(
+            State(state.clone()),
+            Path(created.filter.pk),
+            Json(PatchFilterReq {
+                name: None,
+                field: None,
+                match_type: None,
+                pattern: Some("(unclosed".to_string()),
+                enabled: None,
+                feeds: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(patched.filter.match_type, MatchType::Contains);
+        assert_eq!(patched.filter.pattern, "(unclosed");
     }
 }

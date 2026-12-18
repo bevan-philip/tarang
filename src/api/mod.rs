@@ -61,7 +61,7 @@ impl IntoResponse for AppError {
                 tracing::warn!(error = %self, "request rejected");
                 (StatusCode::CONFLICT, msg.clone())
             }
-            AppError::InvalidFilterPattern(_) => {
+            AppError::InvalidFilterPattern(_) | AppError::Db(DbError::InvalidPattern(_)) => {
                 tracing::warn!(error = %self, "request rejected");
                 (StatusCode::BAD_REQUEST, self.to_string())
             }

@@ -1,6 +1,6 @@
 use super::{Db, DbResult, FeedScope};
 use crate::feed::ParsedArticle;
-use crate::filter::{self, CompiledFilter};
+use crate::filter::CompiledFilter;
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
@@ -119,7 +119,7 @@ fn compute_filter_matches(articles: &[Article], filters: &[CompiledFilter]) -> V
             let content = article.content.as_str();
             filters
                 .iter()
-                .filter(move |f| f.applies_to(article.feed) && filter::matches(f, title, content))
+                .filter(move |f| f.hides(article.feed, title, content))
                 .map(|f| (article.pk, f.pk))
         })
         .collect()
@@ -376,6 +376,7 @@ pub async fn list_articles_by_pks(
 mod tests {
     use super::*;
     use crate::database::create_feed;
+    use crate::filter::{FilterField, MatchType, Rule};
 
     async fn test_db() -> Db {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -537,13 +538,10 @@ mod tests {
     }
 
     fn contains_filter(pattern: &str) -> CompiledFilter {
-        filter::compile_filter(
-            1,
-            filter::FilterField::Both,
-            filter::MatchType::Contains,
-            pattern,
-            None,
-        )
-        .unwrap()
+        CompiledFilter {
+            pk: 1,
+            rule: Rule::new(FilterField::Both, MatchType::Contains, pattern.to_string()).unwrap(),
+            feeds: None,
+        }
     }
 }

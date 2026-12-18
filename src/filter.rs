@@ -22,17 +22,98 @@ pub enum MatchType {
     Regex,
 }
 
-#[derive(Debug)]
-pub enum CompiledMatcher {
+#[derive(Debug, Clone)]
+enum Matcher {
     Contains(String),
     Regex(regex::Regex),
+}
+
+impl Matcher {
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Matcher::Contains(needle) => text.to_lowercase().contains(needle.as_str()),
+            Matcher::Regex(re) => re.is_match(text),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    field: FilterField,
+    match_type: MatchType,
+    pattern: String,
+    matcher: Matcher,
+}
+
+impl Rule {
+    pub fn new(
+        field: FilterField,
+        match_type: MatchType,
+        pattern: String,
+    ) -> Result<Self, regex::Error> {
+        let matcher = match match_type {
+            MatchType::Contains => Matcher::Contains(pattern.to_lowercase()),
+            MatchType::Regex => Matcher::Regex(regex::Regex::new(&pattern)?),
+        };
+        Ok(Rule {
+            field,
+            match_type,
+            pattern,
+            matcher,
+        })
+    }
+
+    pub fn field(&self) -> FilterField {
+        self.field
+    }
+
+    pub fn match_type(&self) -> MatchType {
+        self.match_type
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn matches(&self, title: &str, content: &str) -> bool {
+        match self.field {
+            FilterField::Title => self.matcher.matches(title),
+            FilterField::Content => self.matcher.matches(content),
+            FilterField::Both => self.matcher.matches(title) || self.matcher.matches(content),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RulePatch {
+    pub field: Option<FilterField>,
+    pub match_type: Option<MatchType>,
+    pub pattern: Option<String>,
+}
+
+impl RulePatch {
+    pub fn is_empty(&self) -> bool {
+        self.field.is_none() && self.match_type.is_none() && self.pattern.is_none()
+    }
+
+    pub fn apply(
+        self,
+        field: FilterField,
+        match_type: MatchType,
+        pattern: String,
+    ) -> Result<Rule, regex::Error> {
+        Rule::new(
+            self.field.unwrap_or(field),
+            self.match_type.unwrap_or(match_type),
+            self.pattern.unwrap_or(pattern),
+        )
+    }
 }
 
 #[derive(Debug)]
 pub struct CompiledFilter {
     pub pk: i64,
-    pub field: FilterField,
-    pub matcher: CompiledMatcher,
+    pub rule: Rule,
     pub feeds: Option<HashSet<i64>>,
 }
 
@@ -40,98 +121,9 @@ impl CompiledFilter {
     pub fn applies_to(&self, feed_pk: i64) -> bool {
         self.feeds.as_ref().is_none_or(|f| f.contains(&feed_pk))
     }
-}
 
-pub fn validate_pattern(match_type: MatchType, pattern: &str) -> Result<(), regex::Error> {
-    if match_type == MatchType::Regex {
-        regex::Regex::new(pattern)?;
-    }
-    Ok(())
-}
-
-pub struct EffectiveRule {
-    pub match_type: MatchType,
-    pub pattern: String,
-}
-
-/// Merges optional PATCH fields for match_type/pattern onto an existing
-/// filter row and validates the resulting effective rule. Returns `Ok(None)`
-/// when neither field is being changed. Fixes a real gap: previously,
-/// patching match_type alone (without pattern) skipped validation entirely,
-/// even though update_filter would recompile the *existing* pattern under
-/// the *new* match_type - meaning a PATCH that only flips match_type to
-/// "regex" against an existing non-regex pattern could panic in production
-/// via compile_filter's `.expect()`. This function guarantees that case is
-/// validated before any write, surfacing an ordinary 400 instead.
-pub fn validate_effective_rule(
-    existing: Option<EffectiveRule>,
-    match_type: Option<MatchType>,
-    pattern: Option<&str>,
-) -> Result<Option<EffectiveRule>, regex::Error> {
-    if match_type.is_none() && pattern.is_none() {
-        return Ok(None);
-    }
-
-    let effective_match_type = match match_type {
-        Some(mt) => mt,
-        None => {
-            existing
-                .as_ref()
-                .expect("existing filter required when only pattern changes")
-                .match_type
-        }
-    };
-    let effective_pattern = match pattern {
-        Some(p) => p.to_string(),
-        None => {
-            existing
-                .expect("existing filter required when only match_type changes")
-                .pattern
-        }
-    };
-
-    validate_pattern(effective_match_type, &effective_pattern)?;
-
-    Ok(Some(EffectiveRule {
-        match_type: effective_match_type,
-        pattern: effective_pattern,
-    }))
-}
-
-pub fn compile_filter(
-    pk: i64,
-    field: FilterField,
-    match_type: MatchType,
-    pattern: &str,
-    feeds: Option<HashSet<i64>>,
-) -> Result<CompiledFilter, regex::Error> {
-    let matcher = match match_type {
-        MatchType::Contains => CompiledMatcher::Contains(pattern.to_lowercase()),
-        MatchType::Regex => CompiledMatcher::Regex(regex::Regex::new(pattern)?),
-    };
-
-    Ok(CompiledFilter {
-        pk,
-        field,
-        matcher,
-        feeds,
-    })
-}
-
-fn matches_text(matcher: &CompiledMatcher, text: &str) -> bool {
-    match matcher {
-        CompiledMatcher::Contains(needle) => text.to_lowercase().contains(needle.as_str()),
-        CompiledMatcher::Regex(re) => re.is_match(text),
-    }
-}
-
-pub fn matches(filter: &CompiledFilter, title: &str, content: &str) -> bool {
-    match filter.field {
-        FilterField::Title => matches_text(&filter.matcher, title),
-        FilterField::Content => matches_text(&filter.matcher, content),
-        FilterField::Both => {
-            matches_text(&filter.matcher, title) || matches_text(&filter.matcher, content)
-        }
+    pub fn hides(&self, feed_pk: i64, title: &str, content: &str) -> bool {
+        self.applies_to(feed_pk) && self.rule.matches(title, content)
     }
 }
 
@@ -139,197 +131,136 @@ pub fn matches(filter: &CompiledFilter, title: &str, content: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn contains_filter(field: FilterField, pattern: &str) -> CompiledFilter {
-        CompiledFilter {
-            pk: 1,
-            field,
-            matcher: CompiledMatcher::Contains(pattern.to_lowercase()),
-            feeds: None,
-        }
+    fn rule(field: FilterField, match_type: MatchType, pattern: &str) -> Rule {
+        Rule::new(field, match_type, pattern.to_string()).unwrap()
     }
 
-    fn regex_filter(field: FilterField, pattern: &str) -> CompiledFilter {
+    fn global(rule: Rule) -> CompiledFilter {
         CompiledFilter {
             pk: 1,
-            field,
-            matcher: CompiledMatcher::Regex(regex::Regex::new(pattern).unwrap()),
+            rule,
             feeds: None,
         }
     }
 
     #[test]
     fn contains_is_case_insensitive() {
-        let f = contains_filter(FilterField::Both, "CRYPTO");
-        assert!(matches(&f, "Crypto news today", ""));
-        assert!(matches(&f, "", "the crypto market"));
-        assert!(!matches(&f, "unrelated title", "unrelated body"));
+        let r = rule(FilterField::Both, MatchType::Contains, "CRYPTO");
+        assert!(r.matches("Crypto news today", ""));
+        assert!(r.matches("", "the crypto market"));
+        assert!(!r.matches("unrelated title", "unrelated body"));
     }
 
     #[test]
     fn title_field_ignores_content() {
-        let f = contains_filter(FilterField::Title, "spam");
-        assert!(matches(&f, "spam alert", "harmless body"));
-        assert!(!matches(&f, "harmless title", "spam in the body"));
+        let r = rule(FilterField::Title, MatchType::Contains, "spam");
+        assert!(r.matches("spam alert", "harmless body"));
+        assert!(!r.matches("harmless title", "spam in the body"));
     }
 
     #[test]
     fn content_field_ignores_title() {
-        let f = contains_filter(FilterField::Content, "spam");
-        assert!(!matches(&f, "spam alert", "harmless body"));
-        assert!(matches(&f, "harmless title", "spam in the body"));
+        let r = rule(FilterField::Content, MatchType::Contains, "spam");
+        assert!(!r.matches("spam alert", "harmless body"));
+        assert!(r.matches("harmless title", "spam in the body"));
     }
 
     #[test]
     fn both_fields_checked_independently_not_concatenated() {
         // If title+content were concatenated into one string, "pre" + "fix"
         // would match "^prefix$" even though neither field alone does.
-        let f = regex_filter(FilterField::Both, "^prefix$");
-        assert!(!matches(&f, "pre", "fix"));
+        let r = rule(FilterField::Both, MatchType::Regex, "^prefix$");
+        assert!(!r.matches("pre", "fix"));
 
-        let f2 = regex_filter(FilterField::Both, "^full match$");
-        assert!(matches(&f2, "full match", "unrelated"));
-        assert!(matches(&f2, "unrelated", "full match"));
+        let r2 = rule(FilterField::Both, MatchType::Regex, "^full match$");
+        assert!(r2.matches("full match", "unrelated"));
+        assert!(r2.matches("unrelated", "full match"));
     }
 
     #[test]
-    fn validate_pattern_accepts_valid_regex() {
-        assert!(validate_pattern(MatchType::Regex, r"^foo\d+$").is_ok());
+    fn regex_matches_title_or_content_by_field() {
+        let title = rule(FilterField::Title, MatchType::Regex, r"^\d+$");
+        assert!(title.matches("12345", "irrelevant"));
+        assert!(!title.matches("not digits", "12345"));
+
+        let content = rule(FilterField::Content, MatchType::Regex, r"^\d+$");
+        assert!(!content.matches("12345", "irrelevant"));
+        assert!(content.matches("irrelevant", "12345"));
     }
 
     #[test]
-    fn validate_pattern_rejects_invalid_regex() {
-        assert!(validate_pattern(MatchType::Regex, "(unclosed").is_err());
+    fn rule_accepts_valid_regex() {
+        assert!(Rule::new(FilterField::Both, MatchType::Regex, r"^foo\d+$".to_string()).is_ok());
     }
 
     #[test]
-    fn validate_pattern_always_accepts_contains() {
-        assert!(validate_pattern(MatchType::Contains, "(unclosed").is_ok());
+    fn rule_rejects_invalid_regex() {
+        assert!(Rule::new(FilterField::Both, MatchType::Regex, "(unclosed".to_string()).is_err());
     }
 
     #[test]
-    fn compile_filter_accepts_valid_regex() {
-        assert!(compile_filter(1, FilterField::Both, MatchType::Regex, r"^foo\d+$", None).is_ok());
-    }
-
-    #[test]
-    fn compile_filter_rejects_invalid_regex() {
-        assert!(compile_filter(1, FilterField::Both, MatchType::Regex, "(unclosed", None).is_err());
+    fn rule_accepts_any_contains_pattern() {
+        assert!(
+            Rule::new(
+                FilterField::Both,
+                MatchType::Contains,
+                "(unclosed".to_string()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn global_filter_applies_to_any_feed() {
-        let f = contains_filter(FilterField::Both, "spam");
+        let f = global(rule(FilterField::Both, MatchType::Contains, "spam"));
         assert!(f.applies_to(1));
         assert!(f.applies_to(42));
     }
 
     #[test]
     fn scoped_filter_applies_only_to_listed_feeds() {
-        let mut f = contains_filter(FilterField::Both, "spam");
+        let mut f = global(rule(FilterField::Both, MatchType::Contains, "spam"));
         f.feeds = Some(HashSet::from([1, 2]));
         assert!(f.applies_to(1));
         assert!(f.applies_to(2));
         assert!(!f.applies_to(3));
     }
 
-    fn rule(match_type: MatchType, pattern: &str) -> EffectiveRule {
-        EffectiveRule {
-            match_type,
-            pattern: pattern.to_string(),
-        }
+    #[test]
+    fn scoped_filter_hides_matches_only_on_listed_feeds() {
+        let mut f = global(rule(FilterField::Both, MatchType::Contains, "spam"));
+        f.feeds = Some(HashSet::from([1]));
+        assert!(f.hides(1, "spam", ""));
+        assert!(!f.hides(2, "spam", ""));
+        assert!(!f.hides(1, "ham", ""));
     }
 
     #[test]
-    fn validate_effective_rule_for_create_valid() {
-        let result =
-            validate_effective_rule(None, Some(MatchType::Regex), Some(r"^foo\d+$")).unwrap();
-        let rule = result.unwrap();
-        assert_eq!(rule.match_type, MatchType::Regex);
-        assert_eq!(rule.pattern, r"^foo\d+$");
+    fn patch_keeps_what_it_leaves_out() {
+        let patch = RulePatch {
+            pattern: Some("(unclosed".to_string()),
+            ..Default::default()
+        };
+        let r = patch
+            .apply(FilterField::Title, MatchType::Contains, "old".to_string())
+            .unwrap();
+        assert_eq!(r.field(), FilterField::Title);
+        assert_eq!(r.match_type(), MatchType::Contains);
+        assert_eq!(r.pattern(), "(unclosed");
     }
 
     #[test]
-    fn validate_effective_rule_for_create_invalid() {
-        let result = validate_effective_rule(None, Some(MatchType::Regex), Some("(unclosed"));
+    fn patch_checks_the_merged_rule() {
+        // The stored pattern isn't a valid regex, so switching to regex fails.
+        let patch = RulePatch {
+            match_type: Some(MatchType::Regex),
+            ..Default::default()
+        };
+        let result = patch.apply(
+            FilterField::Both,
+            MatchType::Contains,
+            "(unclosed".to_string(),
+        );
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn validate_effective_rule_patch_neither_is_noop() {
-        let result = validate_effective_rule(None, None, None).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn validate_effective_rule_patch_pattern_only_uses_existing_match_type() {
-        let existing = rule(MatchType::Contains, "old-pattern");
-        let result = validate_effective_rule(Some(existing), None, Some("(unclosed")).unwrap();
-        // Existing match_type is "contains", so an unbalanced paren is fine.
-        let rule = result.unwrap();
-        assert_eq!(rule.match_type, MatchType::Contains);
-        assert_eq!(rule.pattern, "(unclosed");
-    }
-
-    #[test]
-    fn validate_effective_rule_patch_match_type_only_revalidates_existing_pattern() {
-        // Regression case: an existing "contains" filter has a pattern that
-        // is not valid regex. Patching match_type alone to "regex" must
-        // revalidate that existing pattern and fail cleanly.
-        let existing = rule(MatchType::Contains, "(unclosed");
-        let result = validate_effective_rule(Some(existing), Some(MatchType::Regex), None);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn validate_effective_rule_patch_both() {
-        let existing = rule(MatchType::Contains, "old-pattern");
-        let result =
-            validate_effective_rule(Some(existing), Some(MatchType::Regex), Some(r"^new\d+$"))
-                .unwrap();
-        let rule = result.unwrap();
-        assert_eq!(rule.match_type, MatchType::Regex);
-        assert_eq!(rule.pattern, r"^new\d+$");
-    }
-
-    #[test]
-    fn compile_filter_field_title_row() {
-        let compiled =
-            compile_filter(1, FilterField::Title, MatchType::Contains, "spam", None).unwrap();
-        assert_eq!(compiled.field, FilterField::Title);
-        assert!(matches(&compiled, "spam alert", "harmless"));
-        assert!(!matches(&compiled, "harmless", "spam in body"));
-    }
-
-    #[test]
-    fn compile_filter_field_content_row() {
-        let compiled =
-            compile_filter(1, FilterField::Content, MatchType::Contains, "spam", None).unwrap();
-        assert_eq!(compiled.field, FilterField::Content);
-        assert!(!matches(&compiled, "spam alert", "harmless"));
-        assert!(matches(&compiled, "harmless", "spam in body"));
-    }
-
-    #[test]
-    fn compile_filter_contains_match_type_is_case_insensitive() {
-        let compiled =
-            compile_filter(1, FilterField::Both, MatchType::Contains, "SPAM", None).unwrap();
-        assert!(matches!(compiled.matcher, CompiledMatcher::Contains(_)));
-        assert!(matches(&compiled, "a spam alert", ""));
-    }
-
-    #[test]
-    fn matches_text_regex_arm_for_title_field() {
-        let compiled =
-            compile_filter(1, FilterField::Title, MatchType::Regex, r"^\d+$", None).unwrap();
-        assert!(matches(&compiled, "12345", "irrelevant"));
-        assert!(!matches(&compiled, "not digits", "12345"));
-    }
-
-    #[test]
-    fn matches_text_regex_arm_for_content_field() {
-        let compiled =
-            compile_filter(1, FilterField::Content, MatchType::Regex, r"^\d+$", None).unwrap();
-        assert!(!matches(&compiled, "12345", "irrelevant"));
-        assert!(matches(&compiled, "irrelevant", "12345"));
     }
 }
