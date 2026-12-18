@@ -1,6 +1,6 @@
 use super::{Db, DbResult, FeedScope};
 use crate::feed::ParsedArticle;
-use crate::filter::{self, CompiledFilter};
+use crate::filter::CompiledFilter;
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
@@ -119,7 +119,7 @@ fn compute_filter_matches(articles: &[Article], filters: &[CompiledFilter]) -> V
             let content = article.content.as_str();
             filters
                 .iter()
-                .filter(move |f| f.applies_to(article.feed) && filter::matches(f, title, content))
+                .filter(move |f| f.hides(article.feed, title, content))
                 .map(|f| (article.pk, f.pk))
         })
         .collect()
@@ -376,6 +376,7 @@ pub async fn list_articles_by_pks(
 mod tests {
     use super::*;
     use crate::database::create_feed;
+    use crate::filter::{FilterField, MatchType, Rule, Scope};
 
     async fn test_db() -> Db {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -515,7 +516,7 @@ mod tests {
             fake_article(2, 20, "crypto update", ""),
         ];
         let mut filter = contains_filter("crypto");
-        filter.feeds = Some(std::collections::HashSet::from([10]));
+        filter.scope = Scope::of([10]);
         let pairs = compute_filter_matches(&articles, std::slice::from_ref(&filter));
         assert_eq!(pairs, vec![(1, 1)]);
     }
@@ -537,6 +538,10 @@ mod tests {
     }
 
     fn contains_filter(pattern: &str) -> CompiledFilter {
-        filter::compile_filter(1, "both", "contains", pattern, None).unwrap()
+        CompiledFilter {
+            pk: 1,
+            rule: Rule::new(FilterField::Both, MatchType::Contains, pattern.to_string()).unwrap(),
+            scope: Scope::AllFeeds,
+        }
     }
 }

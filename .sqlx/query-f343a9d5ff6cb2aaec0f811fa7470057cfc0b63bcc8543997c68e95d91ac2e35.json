@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT pk, name, field, match_type, pattern, enabled as \"enabled: bool\", created_at FROM filter ORDER BY pk",
+  "query": "UPDATE filter\n           SET name       = COALESCE(?, name),\n               field      = COALESCE(?, field),\n               match_type = COALESCE(?, match_type),\n               pattern    = COALESCE(?, pattern),\n               enabled    = COALESCE(?, enabled)\n           WHERE pk = ?\n           RETURNING pk, name, field as \"field: FilterField\", match_type as \"match_type: MatchType\", pattern, enabled as \"enabled: bool\", created_at",
   "describe": {
     "columns": [
       {
@@ -26,7 +26,7 @@
         }
       },
       {
-        "name": "field",
+        "name": "field: FilterField",
         "ordinal": 2,
         "type_info": "Text",
         "origin": {
@@ -37,7 +37,7 @@
         }
       },
       {
-        "name": "match_type",
+        "name": "match_type: MatchType",
         "ordinal": 3,
         "type_info": "Text",
         "origin": {
@@ -82,7 +82,7 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 6
     },
     "nullable": [
       false,
@@ -94,5 +94,5 @@
       false
     ]
   },
-  "hash": "7a6a31d3c6550a83f45a22441b77db9ad69662e80087a3dae524e568103f22d1"
+  "hash": "f343a9d5ff6cb2aaec0f811fa7470057cfc0b63bcc8543997c68e95d91ac2e35"
 }

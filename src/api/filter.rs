@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use super::AppError;
 use crate::{
     AppState,
-    database::{self, Article, DbError, Filter},
-    filter,
+    database::{self, Article, Filter},
+    filter::{FilterField, MatchType, Rule, RulePatch, Scope},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -35,8 +35,8 @@ pub struct FilterWithFeeds {
 pub struct PostFilterReq {
     pub name: String,
     #[serde(default)]
-    pub field: Option<String>,
-    pub match_type: String,
+    pub field: FilterField,
+    pub match_type: MatchType,
     pub pattern: String,
     #[serde(default)]
     pub feeds: Option<Vec<i64>>,
@@ -46,21 +46,9 @@ pub async fn post_filter(
     State(AppState { db, .. }): State<AppState>,
     Json(payload): Json<PostFilterReq>,
 ) -> Result<Json<FilterWithMatches>, AppError> {
-    // Validated here so create_filter's compile_filter() cannot observe an
-    // invalid pattern.
-    filter::validate_effective_rule(None, Some(&payload.match_type), Some(&payload.pattern))?;
-
-    let field = payload.field.as_deref().unwrap_or("both");
-    let feed_pks = payload.feeds.as_deref().unwrap_or(&[]);
-    let created = database::create_filter(
-        &db,
-        &payload.name,
-        field,
-        &payload.match_type,
-        &payload.pattern,
-        feed_pks,
-    )
-    .await?;
+    let rule = Rule::new(payload.field, payload.match_type, payload.pattern)?;
+    let scope = Scope::of(payload.feeds.unwrap_or_default());
+    let created = database::create_filter(&db, &payload.name, rule, scope).await?;
     let feeds = database::list_filter_feed_pks(&db, created.pk).await?;
     let matched_articles = database::list_articles_matched_by_filter(&db, created.pk).await?;
 
@@ -96,8 +84,8 @@ pub async fn get_filter(
 #[derive(Deserialize, JsonSchema)]
 pub struct PatchFilterReq {
     pub name: Option<String>,
-    pub field: Option<String>,
-    pub match_type: Option<String>,
+    pub field: Option<FilterField>,
+    pub match_type: Option<MatchType>,
     pub pattern: Option<String>,
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -109,29 +97,18 @@ pub async fn patch_filter(
     Path(id): Path<i64>,
     Json(payload): Json<PatchFilterReq>,
 ) -> Result<Json<FilterWithMatches>, AppError> {
-    if payload.match_type.is_some() || payload.pattern.is_some() {
-        // A client tweaking the pattern shouldn't have to resend
-        // match_type - fall back to the row's existing value.
-        let existing = database::get_filter(&db, id)
-            .await?
-            .ok_or_else(|| DbError::NotFound(format!("filter {id} not found")))?;
-        filter::validate_effective_rule(
-            Some(existing.rule()),
-            payload.match_type.as_deref(),
-            payload.pattern.as_deref(),
-        )?;
-    }
-
     let updated = database::update_filter(
         &db,
         id,
         database::UpdateFilterFields {
             name: payload.name,
-            field: payload.field,
-            match_type: payload.match_type,
-            pattern: payload.pattern,
+            rule: RulePatch {
+                field: payload.field,
+                match_type: payload.match_type,
+                pattern: payload.pattern,
+            },
             enabled: payload.enabled,
-            feed_pks: payload.feeds,
+            scope: payload.feeds.map(Scope::of),
         },
     )
     .await?;
@@ -205,11 +182,21 @@ mod tests {
     fn post_req(feeds: Option<Vec<i64>>) -> PostFilterReq {
         PostFilterReq {
             name: "Crypto".to_string(),
-            field: None,
-            match_type: "contains".to_string(),
+            field: FilterField::Both,
+            match_type: MatchType::Contains,
             pattern: "crypto".to_string(),
             feeds,
         }
+    }
+
+    #[test]
+    fn unknown_match_type_is_rejected_with_the_request() {
+        let result = serde_json::from_value::<PostFilterReq>(serde_json::json!({
+            "name": "Crypto",
+            "match_type": "nonsense",
+            "pattern": "crypto",
+        }));
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -354,8 +341,8 @@ mod tests {
             State(state.clone()),
             Json(PostFilterReq {
                 name: "Odd pattern".to_string(),
-                field: None,
-                match_type: "contains".to_string(),
+                field: FilterField::Both,
+                match_type: MatchType::Contains,
                 pattern: "(unclosed".to_string(),
                 feeds: None,
             }),
@@ -369,20 +356,54 @@ mod tests {
             Json(PatchFilterReq {
                 name: None,
                 field: None,
-                match_type: Some("regex".to_string()),
+                match_type: Some(MatchType::Regex),
                 pattern: None,
                 enabled: None,
                 feeds: None,
             }),
         )
         .await;
-        assert!(result.is_err(), "expected a clean error, not a panic");
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Db(database::DbError::InvalidPattern(_)))
+            ),
+            "expected an invalid-pattern error"
+        );
 
         let stored = database::get_filter(&state.db, created.filter.pk)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.match_type, "contains");
+        assert_eq!(stored.match_type, MatchType::Contains);
         assert_eq!(stored.pattern, "(unclosed");
+    }
+
+    #[tokio::test]
+    async fn patching_pattern_alone_keeps_the_existing_match_type() {
+        let state = test_state().await;
+
+        let Json(created) = post_filter(State(state.clone()), Json(post_req(None)))
+            .await
+            .unwrap();
+
+        // "(unclosed" is not a valid regex, so this only succeeds if the
+        // stored "contains" match type is kept.
+        let Json(patched) = patch_filter(
+            State(state.clone()),
+            Path(created.filter.pk),
+            Json(PatchFilterReq {
+                name: None,
+                field: None,
+                match_type: None,
+                pattern: Some("(unclosed".to_string()),
+                enabled: None,
+                feeds: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(patched.filter.match_type, MatchType::Contains);
+        assert_eq!(patched.filter.pattern, "(unclosed");
     }
 }

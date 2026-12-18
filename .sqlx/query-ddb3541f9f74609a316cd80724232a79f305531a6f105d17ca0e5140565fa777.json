@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO filter (name, field, match_type, pattern)\n           VALUES (?, ?, ?, ?)\n           RETURNING pk, name, field, match_type, pattern, enabled as \"enabled: bool\", created_at",
+  "query": "SELECT pk, name, field as \"field: FilterField\", match_type as \"match_type: MatchType\", pattern, enabled as \"enabled: bool\", created_at FROM filter WHERE pk = ?",
   "describe": {
     "columns": [
       {
@@ -26,7 +26,7 @@
         }
       },
       {
-        "name": "field",
+        "name": "field: FilterField",
         "ordinal": 2,
         "type_info": "Text",
         "origin": {
@@ -37,7 +37,7 @@
         }
       },
       {
-        "name": "match_type",
+        "name": "match_type: MatchType",
         "ordinal": 3,
         "type_info": "Text",
         "origin": {
@@ -82,7 +82,7 @@
       }
     ],
     "parameters": {
-      "Right": 4
+      "Right": 1
     },
     "nullable": [
       false,
@@ -94,5 +94,5 @@
       false
     ]
   },
-  "hash": "b659465da254ceb9cf2d96ef17e24e5c64662c0b62b49b0c588b3f99f595fe19"
+  "hash": "ddb3541f9f74609a316cd80724232a79f305531a6f105d17ca0e5140565fa777"
 }

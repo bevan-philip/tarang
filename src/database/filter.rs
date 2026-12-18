@@ -1,64 +1,60 @@
+use super::DbError;
 use super::{Article, Db, DbResult, record_filter_matches};
-use crate::filter::{self, CompiledFilter, EffectiveRule, MatchType};
+use crate::filter::{CompiledFilter, FilterField, MatchType, Rule, RulePatch, Scope};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Filter {
     pub pk: i64,
     pub name: String,
-    pub field: String,
-    pub match_type: String,
+    pub field: FilterField,
+    pub match_type: MatchType,
     pub pattern: String,
     pub enabled: bool,
     pub created_at: i64,
 }
 
 impl Filter {
-    pub fn compile(&self, feeds: Option<HashSet<i64>>) -> Result<CompiledFilter, regex::Error> {
-        filter::compile_filter(self.pk, &self.field, &self.match_type, &self.pattern, feeds)
+    pub fn rule(&self) -> Result<Rule, regex::Error> {
+        Rule::new(self.field, self.match_type, self.pattern.clone())
     }
 
-    pub fn rule(&self) -> EffectiveRule {
-        EffectiveRule {
-            match_type: MatchType::parse(&self.match_type),
-            pattern: self.pattern.clone(),
-        }
+    pub fn compile(&self, scope: Scope) -> Result<CompiledFilter, regex::Error> {
+        Ok(CompiledFilter {
+            pk: self.pk,
+            rule: self.rule()?,
+            scope,
+        })
     }
 }
 
-pub async fn create_filter(
-    db: &Db,
-    name: &str,
-    field: &str,
-    match_type: &str,
-    pattern: &str,
-    feed_pks: &[i64],
-) -> DbResult<Filter> {
+pub async fn create_filter(db: &Db, name: &str, rule: Rule, scope: Scope) -> DbResult<Filter> {
+    let field = rule.field();
+    let match_type = rule.match_type();
+    let pattern = rule.pattern();
     let row = sqlx::query_as!(
         Filter,
         r#"INSERT INTO filter (name, field, match_type, pattern)
            VALUES (?, ?, ?, ?)
-           RETURNING pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at"#,
+           RETURNING pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at"#,
         name,
-        field,
-        match_type,
+        field as _,
+        match_type as _,
         pattern,
     )
     .fetch_one(&db.write)
     .await?;
 
-    replace_filter_feeds(db, row.pk, feed_pks).await?;
+    replace_filter_feeds(db, row.pk, &scope).await?;
 
-    let feeds = (!feed_pks.is_empty()).then(|| feed_pks.iter().copied().collect());
-    // The API handler is expected to call filter::validate_pattern (or
-    // validate_effective_rule) with this same pattern before persisting, so
-    // compile_filter failing here should not happen in practice. This `?`
-    // is defense-in-depth, not a hard contract - if it ever does fail, the
-    // caller gets an ordinary error instead of a panic.
-    let compiled = row.compile(feeds)?;
+    let compiled = CompiledFilter {
+        pk: row.pk,
+        rule,
+        scope,
+    };
     let articles = super::list_all_articles(db).await?;
     record_filter_matches(db, &articles, std::slice::from_ref(&compiled)).await?;
 
@@ -68,7 +64,7 @@ pub async fn create_filter(
 pub async fn list_filters(db: &Db) -> DbResult<Vec<Filter>> {
     let rows = sqlx::query_as!(
         Filter,
-        r#"SELECT pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at FROM filter ORDER BY pk"#
+        r#"SELECT pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at FROM filter ORDER BY pk"#
     )
     .fetch_all(&db.read)
     .await?;
@@ -79,7 +75,7 @@ pub async fn list_filters(db: &Db) -> DbResult<Vec<Filter>> {
 pub async fn get_filter(db: &Db, pk: i64) -> DbResult<Option<Filter>> {
     let row = sqlx::query_as!(
         Filter,
-        r#"SELECT pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at FROM filter WHERE pk = ?"#,
+        r#"SELECT pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at FROM filter WHERE pk = ?"#,
         pk,
     )
     .fetch_optional(&db.read)
@@ -91,14 +87,35 @@ pub async fn get_filter(db: &Db, pk: i64) -> DbResult<Option<Filter>> {
 #[derive(Debug, Default)]
 pub struct UpdateFilterFields {
     pub name: Option<String>,
-    pub field: Option<String>,
-    pub match_type: Option<String>,
-    pub pattern: Option<String>,
+    pub rule: RulePatch,
     pub enabled: Option<bool>,
-    pub feed_pks: Option<Vec<i64>>,
+    pub scope: Option<Scope>,
 }
 
 pub async fn update_filter(db: &Db, pk: i64, fields: UpdateFilterFields) -> DbResult<Filter> {
+    // The stored rule is read, patched and written back in one transaction,
+    // so a concurrent change to another part of the rule isn't lost.
+    let mut tx = db.write.begin().await?;
+    let rule = if fields.rule.is_empty() {
+        None
+    } else {
+        let current = sqlx::query!(
+            r#"SELECT field as "field: FilterField", match_type as "match_type: MatchType", pattern
+               FROM filter WHERE pk = ?"#,
+            pk,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("filter {pk} not found")))?;
+        Some(
+            fields
+                .rule
+                .apply(current.field, current.match_type, current.pattern)?,
+        )
+    };
+    let field = rule.as_ref().map(Rule::field);
+    let match_type = rule.as_ref().map(Rule::match_type);
+    let pattern = rule.as_ref().map(Rule::pattern);
     let row = sqlx::query_as!(
         Filter,
         r#"UPDATE filter
@@ -108,39 +125,35 @@ pub async fn update_filter(db: &Db, pk: i64, fields: UpdateFilterFields) -> DbRe
                pattern    = COALESCE(?, pattern),
                enabled    = COALESCE(?, enabled)
            WHERE pk = ?
-           RETURNING pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at"#,
+           RETURNING pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at"#,
         fields.name.as_deref(),
-        fields.field.as_deref(),
-        fields.match_type.as_deref(),
-        fields.pattern.as_deref(),
+        field as _,
+        match_type as _,
+        pattern,
         fields.enabled,
         pk,
     )
-    .fetch_one(&db.write)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    if let Some(feed_pks) = &fields.feed_pks {
-        replace_filter_feeds(db, pk, feed_pks).await?;
+    if let Some(scope) = &fields.scope {
+        replace_filter_feeds(db, pk, scope).await?;
     }
 
-    if fields.field.is_some()
-        || fields.match_type.is_some()
-        || fields.pattern.is_some()
-        || fields.feed_pks.is_some()
-    {
+    if rule.is_some() || fields.scope.is_some() {
         // Rule content or feed scope changed - resweep against every
         // article using the filter's current (possibly just-updated) feed
-        // set. Same `?` rationale as create_filter: the API handler
-        // validates the effective pattern before calling update_filter, so
-        // this is defense-in-depth rather than a hard contract.
-        let feeds = match &fields.feed_pks {
-            Some(feed_pks) => (!feed_pks.is_empty()).then(|| feed_pks.iter().copied().collect()),
-            None => {
-                let current = list_filter_feed_pks(db, pk).await?;
-                (!current.is_empty()).then(|| current.into_iter().collect())
-            }
+        // set.
+        let scope = match fields.scope {
+            Some(scope) => scope,
+            None => Scope::of(list_filter_feed_pks(db, pk).await?),
         };
-        let compiled = row.compile(feeds)?;
+        let rule = match rule {
+            Some(rule) => rule,
+            None => row.rule()?,
+        };
+        let compiled = CompiledFilter { pk, rule, scope };
         clear_matches_for_filter(db, pk).await?;
         let articles = super::list_all_articles(db).await?;
         record_filter_matches(db, &articles, std::slice::from_ref(&compiled)).await?;
@@ -153,19 +166,16 @@ pub async fn load_compiled_filters(db: &Db) -> DbResult<Vec<CompiledFilter>> {
     let rows = list_filters(db).await?;
     let pairs = list_all_filter_feed_pairs(db).await?;
 
-    let mut feeds_by_filter: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut feeds_by_filter: HashMap<i64, Vec<i64>> = HashMap::new();
     for (filter_pk, feed_pk) in pairs {
-        feeds_by_filter
-            .entry(filter_pk)
-            .or_default()
-            .insert(feed_pk);
+        feeds_by_filter.entry(filter_pk).or_default().push(feed_pk);
     }
 
     let filters = rows
         .into_iter()
         .filter_map(|row| {
-            let feeds = feeds_by_filter.remove(&row.pk);
-            match row.compile(feeds) {
+            let scope = Scope::of(feeds_by_filter.remove(&row.pk).unwrap_or_default());
+            match row.compile(scope) {
                 Ok(filter) => Some(filter),
                 Err(err) => {
                     tracing::warn!(filter = row.pk, error = %err, "skipping filter with invalid pattern");
@@ -205,14 +215,14 @@ pub async fn list_all_filter_feed_pairs(db: &Db) -> DbResult<Vec<(i64, i64)>> {
     Ok(rows.into_iter().map(|r| (r.filter, r.feed)).collect())
 }
 
-pub async fn replace_filter_feeds(db: &Db, filter_pk: i64, feed_pks: &[i64]) -> DbResult<()> {
+pub async fn replace_filter_feeds(db: &Db, filter_pk: i64, scope: &Scope) -> DbResult<()> {
     sqlx::query!("DELETE FROM filter_feed WHERE filter = ?", filter_pk)
         .execute(&db.write)
         .await?;
 
-    if feed_pks.is_empty() {
+    let Scope::Feeds(feed_pks) = scope else {
         return Ok(());
-    }
+    };
 
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("INSERT INTO filter_feed (filter, feed) ");
 

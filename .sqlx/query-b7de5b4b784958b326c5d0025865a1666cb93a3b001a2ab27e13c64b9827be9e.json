@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT field as \"field: FilterField\", match_type as \"match_type: MatchType\", pattern\n               FROM filter WHERE pk = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "field: FilterField",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filter",
+            "name": "field"
+          }
+        }
+      },
+      {
+        "name": "match_type: MatchType",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filter",
+            "name": "match_type"
+          }
+        }
+      },
+      {
+        "name": "pattern",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filter",
+            "name": "pattern"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b7de5b4b784958b326c5d0025865a1666cb93a3b001a2ab27e13c64b9827be9e"
+}
