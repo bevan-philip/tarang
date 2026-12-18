@@ -16,7 +16,7 @@ use crate::greader::responses::{
     QuickAddResponse, Subscription, SubscriptionCategory, SubscriptionListResponse, Tag,
     TagListResponse,
 };
-use crate::subscribe::{FeedError, FeedOptions, create_feed_with_articles};
+use crate::subscribe::{FeedError, FeedOptions, create_feed_with_articles, feed_source};
 
 pub async fn tag_list(
     State(AppState { db, .. }): State<AppState>,
@@ -89,8 +89,15 @@ pub async fn subscription_quickadd(
     // Real clients quickadd defensively and expect a normal response on
     // "already subscribed," not a 409 — so fall back to a lookup instead
     // of surfacing the conflict.
-    let feed = match create_feed_with_articles(&db, &http, &atproto, url, FeedOptions::default())
-        .await
+    let source = feed_source(url)?;
+    let feed = match create_feed_with_articles(
+        &db,
+        &http,
+        &atproto,
+        &source,
+        FeedOptions::default(),
+    )
+    .await
     {
         Ok(feed) => feed,
         Err(FeedError::Db(DbError::AlreadyExists(_))) => crate::database::get_feed_by_url(&db, url)
@@ -146,11 +153,12 @@ pub async fn subscription_edit(
                 None => None,
             };
 
+            let source = feed_source(&url)?;
             match create_feed_with_articles(
                 &db,
                 &http,
                 &atproto,
-                &url,
+                &source,
                 FeedOptions {
                     name: title,
                     category: category_pk,
@@ -379,7 +387,7 @@ mod tests {
             &state.db,
             &state.http,
             &state.atproto,
-            &url,
+            &crate::subscribe::feed_source(&url).unwrap(),
             crate::subscribe::FeedOptions::default(),
         )
         .await

@@ -15,7 +15,7 @@ use crate::{
         set_feed_disabled, update_feed,
     },
     discovery::resolve_feed_url,
-    subscribe::{FeedOptions, check_url, create_feed_with_articles},
+    subscribe::{FeedOptions, create_feed_with_articles, feed_source},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -69,19 +69,19 @@ pub async fn post_feed(
     }): State<AppState>,
     Json(payload): Json<PostFeedReq>,
 ) -> Result<Json<PostFeedResp>, AppError> {
-    check_url(&payload.url)?;
-    let (url, response) = if payload.discovery.unwrap_or(true) {
+    let given = feed_source(&payload.url)?;
+    let (source, response) = if payload.discovery.unwrap_or(true) {
         let discovered = resolve_feed_url(&http, &discovery, &payload.url).await?;
-        (discovered.url, discovered.response)
+        (feed_source(&discovered.url)?, discovered.response)
     } else {
-        (payload.url.clone(), None)
+        (given, None)
     };
 
     let feed = create_feed_with_articles(
         &db,
         &http,
         &atproto,
-        &url,
+        &source,
         FeedOptions {
             name: payload.name,
             category: payload.category_id,

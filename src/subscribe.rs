@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use crate::atproto::{self, AtprotoError, PublicationUri};
+use crate::atproto::{self, AtprotoError};
 use crate::config::AtprotoConfig;
 use crate::database::{self, Db, DbError};
 use crate::feed::FeedHints;
 use crate::feed::{ParseError, ParsedArticle, ParsedFeedResult, log_skipped, parse_feed};
 use crate::http;
 use crate::http::Validators;
-use crate::poll;
+use crate::poll::{self, FeedSource};
 use futures::stream::{self, StreamExt};
 
 #[derive(Debug, thiserror::Error)]
@@ -35,33 +35,11 @@ impl FeedError {
 
 pub type FeedResult<T> = Result<T, FeedError>;
 
-pub fn check_url(url: &str) -> FeedResult<()> {
-    let invalid = |reason| {
-        Err(FeedError::InvalidUrl {
-            url: url.to_string(),
-            reason,
-        })
-    };
-    // The url crate always escapes these, so they only appear in pasted text.
-    if url.starts_with("at://") {
-        return match PublicationUri::parse(url) {
-            Ok(_) => Ok(()),
-            Err(reason) => invalid(reason),
-        };
-    }
-    if url
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || "\"<>".contains(c))
-    {
-        return invalid("it contains a space, quote or other character not expected in a URL");
-    }
-    match reqwest::Url::parse(url) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some() => {
-            Ok(())
-        }
-        Ok(_) => invalid("only http and https URLs with a host are supported"),
-        Err(_) => invalid("it is not a valid URL"),
-    }
+pub fn feed_source(url: &str) -> FeedResult<FeedSource> {
+    FeedSource::parse(url).map_err(|reason| FeedError::InvalidUrl {
+        url: url.to_string(),
+        reason,
+    })
 }
 
 #[derive(Default)]
@@ -79,20 +57,20 @@ pub async fn create_feed_with_articles(
     db: &Db,
     client: &reqwest::Client,
     atproto: &AtprotoConfig,
-    url: &str,
+    source: &FeedSource,
     options: FeedOptions,
 ) -> FeedResult<database::Feed> {
-    check_url(url)?;
-    let fetched = fetch_feed(client, atproto, url, options.response).await?;
+    let fetched = fetch_feed(client, atproto, source, options.response).await?;
+    let url = source.to_string();
     let name = options
         .name
         .or(fetched.title)
-        .unwrap_or_else(|| url.to_string());
+        .unwrap_or_else(|| url.clone());
 
     let feed = database::create_feed(
         db,
         &name,
-        url,
+        &url,
         &fetched.link,
         options.category,
         options.metadata,
@@ -122,12 +100,17 @@ pub async fn bulk_feeds(
     atproto: &AtprotoConfig,
     feeds: Vec<crate::opml::ImportedFeed>,
 ) -> FeedResult<HashMap<crate::opml::ImportedFeed, FetchedFeed>> {
+    let feeds = feeds
+        .into_iter()
+        .map(|feed| feed_source(&feed.url).map(|source| (feed, source)))
+        .collect::<FeedResult<Vec<_>>>()?;
     // Feeds on one host are fetched one after the other; hosts in parallel.
-    let results: Vec<FeedResult<_>> = stream::iter(poll::group_by_host(feeds, |feed| &feed.url))
+    let groups = poll::group_by_host(feeds, |(_, source)| source);
+    let results: Vec<FeedResult<_>> = stream::iter(groups)
         .map(|group| async move {
             let mut results = Vec::with_capacity(group.len());
-            for feed in group {
-                let fetched = fetch_feed(client, atproto, &feed.url, None).await;
+            for (feed, source) in group {
+                let fetched = fetch_feed(client, atproto, &source, None).await;
                 results.push(fetched.map(|fetched| (feed, fetched)));
             }
             results
@@ -210,20 +193,23 @@ pub struct FetchedFeed {
 pub async fn fetch_feed(
     client: &reqwest::Client,
     atproto: &AtprotoConfig,
-    url: &str,
+    source: &FeedSource,
     response: Option<http::Response>,
 ) -> FeedResult<FetchedFeed> {
-    if let Ok(uri) = PublicationUri::parse(url) {
-        let parsed = atproto::fetch_publication(client, atproto, &uri).await?;
-        log_skipped(&parsed.skipped);
-        return Ok(FetchedFeed {
-            title: parsed.title,
-            link: parsed.link,
-            articles: parsed.articles,
-            validators: Validators::default(),
-            hints: parsed.hints,
-        });
-    }
+    let url = match source {
+        FeedSource::Web { url, .. } => url,
+        FeedSource::Publication(uri) => {
+            let parsed = atproto::fetch_publication(client, atproto, uri).await?;
+            log_skipped(&parsed.skipped);
+            return Ok(FetchedFeed {
+                title: parsed.title,
+                link: parsed.link,
+                articles: parsed.articles,
+                validators: Validators::default(),
+                hints: parsed.hints,
+            });
+        }
+    };
     let response = match response {
         Some(response) => response,
         None => http::get(client, url, Default::default()).await?,
@@ -409,47 +395,6 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn check_url_accepts_plain_http_urls() {
-        assert!(check_url("https://example.org/feed?atom").is_ok());
-        assert!(check_url("http://example.org:8080/a/b.xml").is_ok());
-        assert!(check_url("https://example.org/feed?tags=a|b&q='x'^2").is_ok());
-    }
-
-    #[test]
-    fn check_url_rejects_pasted_junk() {
-        for url in [
-            " https://example.org/feed",
-            "https://example.org/feed\n",
-            "\"https://example.org/feed\"",
-            "https://example.org/my feed",
-            "<https://example.org/feed>",
-            "ftp://example.org/feed",
-            "example.org/feed",
-            "",
-        ] {
-            assert!(
-                matches!(check_url(url), Err(FeedError::InvalidUrl { .. })),
-                "{url:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn check_url_accepts_publication_at_uris_only() {
-        assert!(check_url("at://did:plc:abc123/site.standard.publication/3lwafzkjqm25s").is_ok());
-        for url in [
-            "at://alice.example.com/site.standard.publication/3lwafzkjqm25s",
-            "at://did:plc:abc123/site.standard.document/3lwafzkjqm25s",
-            "at://did:plc:abc123",
-        ] {
-            assert!(
-                matches!(check_url(url), Err(FeedError::InvalidUrl { .. })),
-                "{url:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn create_rejects_error_status_with_body_and_adds_nothing() {
         use axum::{Router, http::StatusCode, routing::get};
@@ -468,7 +413,7 @@ mod tests {
             &db,
             &client,
             &Default::default(),
-            &format!("{base}/feed"),
+            &feed_source(&format!("{base}/feed")).unwrap(),
             Default::default(),
         )
         .await;
@@ -508,7 +453,7 @@ mod tests {
             &db,
             &client,
             &Default::default(),
-            &format!("{base}/feed"),
+            &feed_source(&format!("{base}/feed")).unwrap(),
             Default::default(),
         )
         .await
@@ -532,7 +477,7 @@ mod tests {
             &db,
             &client,
             &repo.config,
-            crate::atproto::test_server::URI,
+            &feed_source(crate::atproto::test_server::URI).unwrap(),
             Default::default(),
         )
         .await
