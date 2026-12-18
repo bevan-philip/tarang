@@ -5,17 +5,18 @@ use axum::{
 use axum_jsonschema::Json;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 use super::AppError;
 use crate::{
     AppState,
     database::{
-        ArticlePreview, DbError, Feed, StarredArticlePreview, drop_feed,
+        ArticlePreview, DbError, Feed, Metadata, StarredArticlePreview, drop_feed,
         list_article_previews_for_feed, list_feed, list_starred_articles_with_feed,
         set_feed_disabled, update_feed,
     },
     discovery::resolve_feed_url,
-    subscribe::{FeedOptions, check_url, create_feed_with_articles},
+    subscribe::{FeedOptions, create_feed_with_articles, feed_source},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -42,8 +43,8 @@ pub struct PostFeedReq {
     pub name: Option<String>,
     pub url: String,
     pub category_id: Option<i64>,
-    pub metadata: Option<String>,
-    pub refresh_interval: Option<i64>,
+    pub metadata: Option<Metadata>,
+    pub refresh_interval: Option<NonZeroU32>,
     pub greader_hidden: Option<bool>,
     /// Whether to treat `url` as a page to discover a feed from (e.g. a
     /// YouTube channel or Bluesky profile) rather than a literal feed URL.
@@ -69,19 +70,19 @@ pub async fn post_feed(
     }): State<AppState>,
     Json(payload): Json<PostFeedReq>,
 ) -> Result<Json<PostFeedResp>, AppError> {
-    check_url(&payload.url)?;
-    let (url, response) = if payload.discovery.unwrap_or(true) {
+    let given = feed_source(&payload.url)?;
+    let (source, response) = if payload.discovery.unwrap_or(true) {
         let discovered = resolve_feed_url(&http, &discovery, &payload.url).await?;
-        (discovered.url, discovered.response)
+        (feed_source(&discovered.url)?, discovered.response)
     } else {
-        (payload.url.clone(), None)
+        (given, None)
     };
 
     let feed = create_feed_with_articles(
         &db,
         &http,
         &atproto,
-        &url,
+        &source,
         FeedOptions {
             name: payload.name,
             category: payload.category_id,
@@ -113,8 +114,8 @@ pub async fn delete_feed(
 pub struct PatchFeedReq {
     name: Option<String>,
     display_url: Option<String>,
-    metadata: Option<String>,
-    refresh_interval: Option<i64>,
+    metadata: Option<Metadata>,
+    refresh_interval: Option<NonZeroU32>,
     greader_hidden: Option<bool>,
     /// Set to false to resume polls of a feed that Tarang disabled after errors.
     disabled: Option<bool>,
@@ -136,7 +137,7 @@ pub async fn patch_feed(
         id,
         payload.name.as_deref(),
         payload.display_url.as_deref(),
-        payload.metadata.as_deref(),
+        payload.metadata.as_ref(),
         payload.refresh_interval,
         payload.category_id,
         payload.greader_hidden,
@@ -175,6 +176,34 @@ mod tests {
             discovery: Default::default(),
             atproto: Default::default(),
         }
+    }
+
+    #[test]
+    fn metadata_that_is_not_json_is_rejected_with_the_request() {
+        let result = serde_json::from_value::<PatchFeedReq>(serde_json::json!({
+            "metadata": "{not json",
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn zero_refresh_interval_is_rejected_with_the_request() {
+        let result = serde_json::from_value::<PostFeedReq>(serde_json::json!({
+            "url": "https://example.com/rss",
+            "refresh_interval": 0,
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn valid_metadata_and_refresh_interval_are_accepted() {
+        let req = serde_json::from_value::<PatchFeedReq>(serde_json::json!({
+            "metadata": "{\"colour\": \"red\"}",
+            "refresh_interval": 600,
+        }))
+        .unwrap();
+        assert_eq!(req.metadata.unwrap().as_str(), "{\"colour\": \"red\"}");
+        assert_eq!(req.refresh_interval.unwrap().get(), 600);
     }
 
     #[tokio::test]

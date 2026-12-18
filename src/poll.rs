@@ -295,19 +295,73 @@ pub fn next_state(feed: &Feed, outcome: &Outcome, moved_to_taken: bool, now: i64
     }
 }
 
-// Items are grouped by the host of their URL, keeping their order. A
-// publication's host isn't known until its owner's DID is resolved, so
-// publications are grouped by owner.
-pub fn group_by_host<T>(items: Vec<T>, url: impl Fn(&T) -> &str) -> Vec<Vec<T>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedSource {
+    Web { url: String, host: String },
+    Publication(PublicationUri),
+}
+
+impl FeedSource {
+    pub fn parse(url: &str) -> Result<Self, &'static str> {
+        if url.starts_with("at://") {
+            return PublicationUri::parse(url).map(FeedSource::Publication);
+        }
+        // The url crate always escapes these, so they only appear in pasted text.
+        if url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "\"<>".contains(c))
+        {
+            return Err("it contains a space, quote or other character not expected in a URL");
+        }
+        let parsed = reqwest::Url::parse(url).map_err(|_| "it is not a valid URL")?;
+        match parsed.host_str() {
+            Some(host) if matches!(parsed.scheme(), "http" | "https") => Ok(FeedSource::Web {
+                url: url.to_string(),
+                host: host.to_string(),
+            }),
+            _ => Err("only http and https URLs with a host are supported"),
+        }
+    }
+
+    // A stored URL was checked when it was added, or came from a redirect,
+    // so it is only sorted by kind; one that won't fetch fails its poll.
+    pub fn of_stored(url: &str) -> Self {
+        match PublicationUri::parse(url) {
+            Ok(uri) => FeedSource::Publication(uri),
+            Err(_) => FeedSource::Web {
+                url: url.to_string(),
+                host: reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_string))
+                    .unwrap_or_default(),
+            },
+        }
+    }
+
+    // A publication's host isn't known until its owner's DID is resolved,
+    // so publications are grouped by owner.
+    fn host(&self) -> &str {
+        match self {
+            FeedSource::Web { host, .. } => host,
+            FeedSource::Publication(uri) => &uri.did,
+        }
+    }
+}
+
+impl std::fmt::Display for FeedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeedSource::Web { url, .. } => f.write_str(url),
+            FeedSource::Publication(uri) => uri.fmt(f),
+        }
+    }
+}
+
+// Items are grouped by the host of their source, keeping their order.
+pub fn group_by_host<T>(items: Vec<T>, source: impl Fn(&T) -> &FeedSource) -> Vec<Vec<T>> {
     let mut groups: Vec<(String, Vec<T>)> = Vec::new();
     for item in items {
-        let host = match PublicationUri::parse(url(&item)) {
-            Ok(uri) => uri.did,
-            Err(_) => reqwest::Url::parse(url(&item))
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_string))
-                .unwrap_or_default(),
-        };
+        let host = source(&item).host().to_string();
         match groups.iter_mut().find(|(h, _)| *h == host) {
             Some((_, group)) => group.push(item),
             None => groups.push((host, vec![item])),
@@ -712,11 +766,7 @@ mod tests {
 
     #[test]
     fn feeds_are_grouped_by_host() {
-        let with_url = |pk, url: &str| Feed {
-            pk,
-            url: url.to_string(),
-            ..feed(0)
-        };
+        let with_url = |pk, url: &str| (pk, FeedSource::of_stored(url));
         let feeds = vec![
             with_url(1, "https://a.example/feed"),
             with_url(2, "https://b.example/feed"),
@@ -726,14 +776,58 @@ mod tests {
             with_url(6, "at://did:plc:two/site.standard.publication/a"),
             with_url(7, "at://did:plc:one/site.standard.publication/b"),
         ];
-        let groups: Vec<Vec<i64>> = group_by_host(feeds, |f| &f.url)
+        let groups: Vec<Vec<i64>> = group_by_host(feeds, |(_, source)| source)
             .into_iter()
-            .map(|g| g.into_iter().map(|f| f.pk).collect())
+            .map(|g| g.into_iter().map(|(pk, _)| pk).collect())
             .collect();
         assert_eq!(
             groups,
             vec![vec![1, 3], vec![2], vec![4], vec![5, 7], vec![6]]
         );
+    }
+
+    #[test]
+    fn plain_http_urls_are_web_sources() {
+        for url in [
+            "https://example.org/feed?atom",
+            "http://example.org:8080/a/b.xml",
+            "https://example.org/feed?tags=a|b&q='x'^2",
+        ] {
+            let source = FeedSource::parse(url).unwrap();
+            assert!(matches!(source, FeedSource::Web { .. }), "{url:?}");
+            assert_eq!(source.to_string(), url);
+        }
+    }
+
+    #[test]
+    fn pasted_junk_is_not_a_source() {
+        for url in [
+            " https://example.org/feed",
+            "https://example.org/feed\n",
+            "\"https://example.org/feed\"",
+            "https://example.org/my feed",
+            "<https://example.org/feed>",
+            "ftp://example.org/feed",
+            "example.org/feed",
+            "",
+        ] {
+            assert!(FeedSource::parse(url).is_err(), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn only_publication_at_uris_are_sources() {
+        let uri = "at://did:plc:abc123/site.standard.publication/3lwafzkjqm25s";
+        let source = FeedSource::parse(uri).unwrap();
+        assert!(matches!(source, FeedSource::Publication(_)));
+        assert_eq!(source.to_string(), uri);
+        for url in [
+            "at://alice.example.com/site.standard.publication/3lwafzkjqm25s",
+            "at://did:plc:abc123/site.standard.document/3lwafzkjqm25s",
+            "at://did:plc:abc123",
+        ] {
+            assert!(FeedSource::parse(url).is_err(), "{url:?}");
+        }
     }
 
     #[test]

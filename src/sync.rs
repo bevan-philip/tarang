@@ -1,4 +1,4 @@
-use crate::atproto::{self, PublicationUri};
+use crate::atproto;
 use crate::config::AtprotoConfig;
 use crate::database::{
     self, Db, DbError, DbResult, Feed, list_feeds_due_for_refresh_at, record_poll,
@@ -6,7 +6,7 @@ use crate::database::{
 use crate::feed::log_skipped;
 use crate::filter::CompiledFilter;
 use crate::http;
-use crate::poll::{self, Fetch};
+use crate::poll::{self, FeedSource, Fetch};
 use futures::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,18 +22,26 @@ pub async fn sync_feeds_at(
     atproto: &AtprotoConfig,
     now: i64,
 ) -> DbResult<SyncSummary> {
-    let feeds = list_feeds_due_for_refresh_at(db, now).await?;
+    let feeds: Vec<(Feed, FeedSource)> = list_feeds_due_for_refresh_at(db, now)
+        .await?
+        .into_iter()
+        .map(|feed| {
+            let source = FeedSource::of_stored(&feed.url);
+            (feed, source)
+        })
+        .collect();
     let filters = Arc::new(database::load_compiled_filters(db).await?);
 
     // Feeds on one host are polled one after the other; hosts in parallel.
     let results: Vec<(Feed, DbResult<Option<String>>)> =
-        stream::iter(poll::group_by_host(feeds, |feed| &feed.url))
+        stream::iter(poll::group_by_host(feeds, |(_, source)| source))
             .map(|group| {
                 let filters = Arc::clone(&filters);
                 async move {
                     let mut results = Vec::with_capacity(group.len());
-                    for feed in group {
-                        let result = poll_feed(db, client, atproto, &feed, &filters, now).await;
+                    for (feed, source) in group {
+                        let result =
+                            poll_feed(db, client, atproto, &feed, &source, &filters, now).await;
                         results.push((feed, result));
                     }
                     results
@@ -68,16 +76,17 @@ async fn poll_feed(
     client: &reqwest::Client,
     atproto: &AtprotoConfig,
     feed: &Feed,
+    source: &FeedSource,
     filters: &[CompiledFilter],
     now: i64,
 ) -> DbResult<Option<String>> {
-    let outcome = match PublicationUri::parse(&feed.url) {
-        Ok(uri) => {
-            poll::interpret_publication(atproto::fetch_publication(client, atproto, &uri).await)
+    let outcome = match source {
+        FeedSource::Publication(uri) => {
+            poll::interpret_publication(atproto::fetch_publication(client, atproto, uri).await)
         }
-        Err(_) => {
+        FeedSource::Web { url, .. } => {
             let headers = feed.validators().request_headers();
-            let response = http::get(client, &feed.url, headers)
+            let response = http::get(client, url, headers)
                 .await
                 .map_err(|e| http::describe_error(&e));
             poll::interpret(&response, now)
