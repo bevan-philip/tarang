@@ -376,7 +376,7 @@ pub async fn list_articles_by_pks(
 mod tests {
     use super::*;
     use crate::database::create_feed;
-    use crate::filter::{FilterField, MatchType, Rule};
+    use crate::filter::{FilterField, MatchType, Rule, Scope};
 
     async fn test_db() -> Db {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -516,7 +516,7 @@ mod tests {
             fake_article(2, 20, "crypto update", ""),
         ];
         let mut filter = contains_filter("crypto");
-        filter.feeds = Some(std::collections::HashSet::from([10]));
+        filter.scope = Scope::of([10]);
         let pairs = compute_filter_matches(&articles, std::slice::from_ref(&filter));
         assert_eq!(pairs, vec![(1, 1)]);
     }
@@ -541,7 +541,7 @@ mod tests {
         CompiledFilter {
             pk: 1,
             rule: Rule::new(FilterField::Both, MatchType::Contains, pattern.to_string()).unwrap(),
-            feeds: None,
+            scope: Scope::AllFeeds,
         }
     }
 }

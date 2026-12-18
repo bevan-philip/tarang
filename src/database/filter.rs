@@ -1,10 +1,10 @@
 use super::DbError;
 use super::{Article, Db, DbResult, record_filter_matches};
-use crate::filter::{CompiledFilter, FilterField, MatchType, Rule, RulePatch};
+use crate::filter::{CompiledFilter, FilterField, MatchType, Rule, RulePatch, Scope};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Filter {
@@ -22,16 +22,16 @@ impl Filter {
         Rule::new(self.field, self.match_type, self.pattern.clone())
     }
 
-    pub fn compile(&self, feeds: Option<HashSet<i64>>) -> Result<CompiledFilter, regex::Error> {
+    pub fn compile(&self, scope: Scope) -> Result<CompiledFilter, regex::Error> {
         Ok(CompiledFilter {
             pk: self.pk,
             rule: self.rule()?,
-            feeds,
+            scope,
         })
     }
 }
 
-pub async fn create_filter(db: &Db, name: &str, rule: Rule, feed_pks: &[i64]) -> DbResult<Filter> {
+pub async fn create_filter(db: &Db, name: &str, rule: Rule, scope: Scope) -> DbResult<Filter> {
     let field = rule.field();
     let match_type = rule.match_type();
     let pattern = rule.pattern();
@@ -48,13 +48,12 @@ pub async fn create_filter(db: &Db, name: &str, rule: Rule, feed_pks: &[i64]) ->
     .fetch_one(&db.write)
     .await?;
 
-    replace_filter_feeds(db, row.pk, feed_pks).await?;
+    replace_filter_feeds(db, row.pk, &scope).await?;
 
-    let feeds = (!feed_pks.is_empty()).then(|| feed_pks.iter().copied().collect());
     let compiled = CompiledFilter {
         pk: row.pk,
         rule,
-        feeds,
+        scope,
     };
     let articles = super::list_all_articles(db).await?;
     record_filter_matches(db, &articles, std::slice::from_ref(&compiled)).await?;
@@ -90,7 +89,7 @@ pub struct UpdateFilterFields {
     pub name: Option<String>,
     pub rule: RulePatch,
     pub enabled: Option<bool>,
-    pub feed_pks: Option<Vec<i64>>,
+    pub scope: Option<Scope>,
 }
 
 pub async fn update_filter(db: &Db, pk: i64, fields: UpdateFilterFields) -> DbResult<Filter> {
@@ -138,26 +137,23 @@ pub async fn update_filter(db: &Db, pk: i64, fields: UpdateFilterFields) -> DbRe
     .await?;
     tx.commit().await?;
 
-    if let Some(feed_pks) = &fields.feed_pks {
-        replace_filter_feeds(db, pk, feed_pks).await?;
+    if let Some(scope) = &fields.scope {
+        replace_filter_feeds(db, pk, scope).await?;
     }
 
-    if rule.is_some() || fields.feed_pks.is_some() {
+    if rule.is_some() || fields.scope.is_some() {
         // Rule content or feed scope changed - resweep against every
         // article using the filter's current (possibly just-updated) feed
         // set.
-        let feeds = match &fields.feed_pks {
-            Some(feed_pks) => (!feed_pks.is_empty()).then(|| feed_pks.iter().copied().collect()),
-            None => {
-                let current = list_filter_feed_pks(db, pk).await?;
-                (!current.is_empty()).then(|| current.into_iter().collect())
-            }
+        let scope = match fields.scope {
+            Some(scope) => scope,
+            None => Scope::of(list_filter_feed_pks(db, pk).await?),
         };
         let rule = match rule {
             Some(rule) => rule,
             None => row.rule()?,
         };
-        let compiled = CompiledFilter { pk, rule, feeds };
+        let compiled = CompiledFilter { pk, rule, scope };
         clear_matches_for_filter(db, pk).await?;
         let articles = super::list_all_articles(db).await?;
         record_filter_matches(db, &articles, std::slice::from_ref(&compiled)).await?;
@@ -170,19 +166,16 @@ pub async fn load_compiled_filters(db: &Db) -> DbResult<Vec<CompiledFilter>> {
     let rows = list_filters(db).await?;
     let pairs = list_all_filter_feed_pairs(db).await?;
 
-    let mut feeds_by_filter: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut feeds_by_filter: HashMap<i64, Vec<i64>> = HashMap::new();
     for (filter_pk, feed_pk) in pairs {
-        feeds_by_filter
-            .entry(filter_pk)
-            .or_default()
-            .insert(feed_pk);
+        feeds_by_filter.entry(filter_pk).or_default().push(feed_pk);
     }
 
     let filters = rows
         .into_iter()
         .filter_map(|row| {
-            let feeds = feeds_by_filter.remove(&row.pk);
-            match row.compile(feeds) {
+            let scope = Scope::of(feeds_by_filter.remove(&row.pk).unwrap_or_default());
+            match row.compile(scope) {
                 Ok(filter) => Some(filter),
                 Err(err) => {
                     tracing::warn!(filter = row.pk, error = %err, "skipping filter with invalid pattern");
@@ -222,14 +215,14 @@ pub async fn list_all_filter_feed_pairs(db: &Db) -> DbResult<Vec<(i64, i64)>> {
     Ok(rows.into_iter().map(|r| (r.filter, r.feed)).collect())
 }
 
-pub async fn replace_filter_feeds(db: &Db, filter_pk: i64, feed_pks: &[i64]) -> DbResult<()> {
+pub async fn replace_filter_feeds(db: &Db, filter_pk: i64, scope: &Scope) -> DbResult<()> {
     sqlx::query!("DELETE FROM filter_feed WHERE filter = ?", filter_pk)
         .execute(&db.write)
         .await?;
 
-    if feed_pks.is_empty() {
+    let Scope::Feeds(feed_pks) = scope else {
         return Ok(());
-    }
+    };
 
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("INSERT INTO filter_feed (filter, feed) ");
 

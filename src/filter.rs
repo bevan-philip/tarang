@@ -110,20 +110,40 @@ impl RulePatch {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    AllFeeds,
+    Feeds(HashSet<i64>),
+}
+
+impl Scope {
+    pub fn of(feed_pks: impl IntoIterator<Item = i64>) -> Self {
+        let feeds: HashSet<i64> = feed_pks.into_iter().collect();
+        if feeds.is_empty() {
+            Scope::AllFeeds
+        } else {
+            Scope::Feeds(feeds)
+        }
+    }
+
+    pub fn includes(&self, feed_pk: i64) -> bool {
+        match self {
+            Scope::AllFeeds => true,
+            Scope::Feeds(feeds) => feeds.contains(&feed_pk),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CompiledFilter {
     pub pk: i64,
     pub rule: Rule,
-    pub feeds: Option<HashSet<i64>>,
+    pub scope: Scope,
 }
 
 impl CompiledFilter {
-    pub fn applies_to(&self, feed_pk: i64) -> bool {
-        self.feeds.as_ref().is_none_or(|f| f.contains(&feed_pk))
-    }
-
     pub fn hides(&self, feed_pk: i64, title: &str, content: &str) -> bool {
-        self.applies_to(feed_pk) && self.rule.matches(title, content)
+        self.scope.includes(feed_pk) && self.rule.matches(title, content)
     }
 }
 
@@ -135,12 +155,8 @@ mod tests {
         Rule::new(field, match_type, pattern.to_string()).unwrap()
     }
 
-    fn global(rule: Rule) -> CompiledFilter {
-        CompiledFilter {
-            pk: 1,
-            rule,
-            feeds: None,
-        }
+    fn scoped(rule: Rule, scope: Scope) -> CompiledFilter {
+        CompiledFilter { pk: 1, rule, scope }
     }
 
     #[test]
@@ -211,25 +227,26 @@ mod tests {
     }
 
     #[test]
-    fn global_filter_applies_to_any_feed() {
-        let f = global(rule(FilterField::Both, MatchType::Contains, "spam"));
-        assert!(f.applies_to(1));
-        assert!(f.applies_to(42));
+    fn no_feeds_means_every_feed() {
+        assert_eq!(Scope::of([]), Scope::AllFeeds);
+        assert!(Scope::AllFeeds.includes(1));
+        assert!(Scope::AllFeeds.includes(42));
     }
 
     #[test]
-    fn scoped_filter_applies_only_to_listed_feeds() {
-        let mut f = global(rule(FilterField::Both, MatchType::Contains, "spam"));
-        f.feeds = Some(HashSet::from([1, 2]));
-        assert!(f.applies_to(1));
-        assert!(f.applies_to(2));
-        assert!(!f.applies_to(3));
+    fn listed_feeds_are_the_only_feeds_in_scope() {
+        let scope = Scope::of([1, 2]);
+        assert!(scope.includes(1));
+        assert!(scope.includes(2));
+        assert!(!scope.includes(3));
     }
 
     #[test]
     fn scoped_filter_hides_matches_only_on_listed_feeds() {
-        let mut f = global(rule(FilterField::Both, MatchType::Contains, "spam"));
-        f.feeds = Some(HashSet::from([1]));
+        let f = scoped(
+            rule(FilterField::Both, MatchType::Contains, "spam"),
+            Scope::of([1]),
+        );
         assert!(f.hides(1, "spam", ""));
         assert!(!f.hides(2, "spam", ""));
         assert!(!f.hides(1, "ham", ""));

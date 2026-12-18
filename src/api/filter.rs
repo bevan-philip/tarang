@@ -11,7 +11,7 @@ use super::AppError;
 use crate::{
     AppState,
     database::{self, Article, Filter},
-    filter::{FilterField, MatchType, Rule, RulePatch},
+    filter::{FilterField, MatchType, Rule, RulePatch, Scope},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -47,8 +47,8 @@ pub async fn post_filter(
     Json(payload): Json<PostFilterReq>,
 ) -> Result<Json<FilterWithMatches>, AppError> {
     let rule = Rule::new(payload.field, payload.match_type, payload.pattern)?;
-    let feed_pks = payload.feeds.as_deref().unwrap_or(&[]);
-    let created = database::create_filter(&db, &payload.name, rule, feed_pks).await?;
+    let scope = Scope::of(payload.feeds.unwrap_or_default());
+    let created = database::create_filter(&db, &payload.name, rule, scope).await?;
     let feeds = database::list_filter_feed_pks(&db, created.pk).await?;
     let matched_articles = database::list_articles_matched_by_filter(&db, created.pk).await?;
 
@@ -108,7 +108,7 @@ pub async fn patch_filter(
                 pattern: payload.pattern,
             },
             enabled: payload.enabled,
-            feed_pks: payload.feeds,
+            scope: payload.feeds.map(Scope::of),
         },
     )
     .await?;
