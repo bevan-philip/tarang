@@ -1,5 +1,5 @@
 use super::{Article, Db, DbResult, record_filter_matches};
-use crate::filter::{self, CompiledFilter, EffectiveRule, MatchType};
+use crate::filter::{self, CompiledFilter, EffectiveRule, FilterField, MatchType};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 pub struct Filter {
     pub pk: i64,
     pub name: String,
-    pub field: String,
-    pub match_type: String,
+    pub field: FilterField,
+    pub match_type: MatchType,
     pub pattern: String,
     pub enabled: bool,
     pub created_at: i64,
@@ -18,12 +18,12 @@ pub struct Filter {
 
 impl Filter {
     pub fn compile(&self, feeds: Option<HashSet<i64>>) -> Result<CompiledFilter, regex::Error> {
-        filter::compile_filter(self.pk, &self.field, &self.match_type, &self.pattern, feeds)
+        filter::compile_filter(self.pk, self.field, self.match_type, &self.pattern, feeds)
     }
 
     pub fn rule(&self) -> EffectiveRule {
         EffectiveRule {
-            match_type: MatchType::parse(&self.match_type),
+            match_type: self.match_type,
             pattern: self.pattern.clone(),
         }
     }
@@ -32,8 +32,8 @@ impl Filter {
 pub async fn create_filter(
     db: &Db,
     name: &str,
-    field: &str,
-    match_type: &str,
+    field: FilterField,
+    match_type: MatchType,
     pattern: &str,
     feed_pks: &[i64],
 ) -> DbResult<Filter> {
@@ -41,10 +41,10 @@ pub async fn create_filter(
         Filter,
         r#"INSERT INTO filter (name, field, match_type, pattern)
            VALUES (?, ?, ?, ?)
-           RETURNING pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at"#,
+           RETURNING pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at"#,
         name,
-        field,
-        match_type,
+        field as _,
+        match_type as _,
         pattern,
     )
     .fetch_one(&db.write)
@@ -68,7 +68,7 @@ pub async fn create_filter(
 pub async fn list_filters(db: &Db) -> DbResult<Vec<Filter>> {
     let rows = sqlx::query_as!(
         Filter,
-        r#"SELECT pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at FROM filter ORDER BY pk"#
+        r#"SELECT pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at FROM filter ORDER BY pk"#
     )
     .fetch_all(&db.read)
     .await?;
@@ -79,7 +79,7 @@ pub async fn list_filters(db: &Db) -> DbResult<Vec<Filter>> {
 pub async fn get_filter(db: &Db, pk: i64) -> DbResult<Option<Filter>> {
     let row = sqlx::query_as!(
         Filter,
-        r#"SELECT pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at FROM filter WHERE pk = ?"#,
+        r#"SELECT pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at FROM filter WHERE pk = ?"#,
         pk,
     )
     .fetch_optional(&db.read)
@@ -91,8 +91,8 @@ pub async fn get_filter(db: &Db, pk: i64) -> DbResult<Option<Filter>> {
 #[derive(Debug, Default)]
 pub struct UpdateFilterFields {
     pub name: Option<String>,
-    pub field: Option<String>,
-    pub match_type: Option<String>,
+    pub field: Option<FilterField>,
+    pub match_type: Option<MatchType>,
     pub pattern: Option<String>,
     pub enabled: Option<bool>,
     pub feed_pks: Option<Vec<i64>>,
@@ -108,10 +108,10 @@ pub async fn update_filter(db: &Db, pk: i64, fields: UpdateFilterFields) -> DbRe
                pattern    = COALESCE(?, pattern),
                enabled    = COALESCE(?, enabled)
            WHERE pk = ?
-           RETURNING pk, name, field, match_type, pattern, enabled as "enabled: bool", created_at"#,
+           RETURNING pk, name, field as "field: FilterField", match_type as "match_type: MatchType", pattern, enabled as "enabled: bool", created_at"#,
         fields.name.as_deref(),
-        fields.field.as_deref(),
-        fields.match_type.as_deref(),
+        fields.field as _,
+        fields.match_type as _,
         fields.pattern.as_deref(),
         fields.enabled,
         pk,

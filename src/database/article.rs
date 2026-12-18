@@ -537,6 +537,13 @@ mod tests {
     }
 
     fn contains_filter(pattern: &str) -> CompiledFilter {
-        filter::compile_filter(1, "both", "contains", pattern, None).unwrap()
+        filter::compile_filter(
+            1,
+            filter::FilterField::Both,
+            filter::MatchType::Contains,
+            pattern,
+            None,
+        )
+        .unwrap()
     }
 }

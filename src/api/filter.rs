@@ -11,7 +11,7 @@ use super::AppError;
 use crate::{
     AppState,
     database::{self, Article, DbError, Filter},
-    filter,
+    filter::{self, FilterField, MatchType},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -35,8 +35,8 @@ pub struct FilterWithFeeds {
 pub struct PostFilterReq {
     pub name: String,
     #[serde(default)]
-    pub field: Option<String>,
-    pub match_type: String,
+    pub field: FilterField,
+    pub match_type: MatchType,
     pub pattern: String,
     #[serde(default)]
     pub feeds: Option<Vec<i64>>,
@@ -48,15 +48,14 @@ pub async fn post_filter(
 ) -> Result<Json<FilterWithMatches>, AppError> {
     // Validated here so create_filter's compile_filter() cannot observe an
     // invalid pattern.
-    filter::validate_effective_rule(None, Some(&payload.match_type), Some(&payload.pattern))?;
+    filter::validate_effective_rule(None, Some(payload.match_type), Some(&payload.pattern))?;
 
-    let field = payload.field.as_deref().unwrap_or("both");
     let feed_pks = payload.feeds.as_deref().unwrap_or(&[]);
     let created = database::create_filter(
         &db,
         &payload.name,
-        field,
-        &payload.match_type,
+        payload.field,
+        payload.match_type,
         &payload.pattern,
         feed_pks,
     )
@@ -96,8 +95,8 @@ pub async fn get_filter(
 #[derive(Deserialize, JsonSchema)]
 pub struct PatchFilterReq {
     pub name: Option<String>,
-    pub field: Option<String>,
-    pub match_type: Option<String>,
+    pub field: Option<FilterField>,
+    pub match_type: Option<MatchType>,
     pub pattern: Option<String>,
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -117,7 +116,7 @@ pub async fn patch_filter(
             .ok_or_else(|| DbError::NotFound(format!("filter {id} not found")))?;
         filter::validate_effective_rule(
             Some(existing.rule()),
-            payload.match_type.as_deref(),
+            payload.match_type,
             payload.pattern.as_deref(),
         )?;
     }
@@ -205,11 +204,21 @@ mod tests {
     fn post_req(feeds: Option<Vec<i64>>) -> PostFilterReq {
         PostFilterReq {
             name: "Crypto".to_string(),
-            field: None,
-            match_type: "contains".to_string(),
+            field: FilterField::Both,
+            match_type: MatchType::Contains,
             pattern: "crypto".to_string(),
             feeds,
         }
+    }
+
+    #[test]
+    fn unknown_match_type_is_rejected_with_the_request() {
+        let result = serde_json::from_value::<PostFilterReq>(serde_json::json!({
+            "name": "Crypto",
+            "match_type": "nonsense",
+            "pattern": "crypto",
+        }));
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -354,8 +363,8 @@ mod tests {
             State(state.clone()),
             Json(PostFilterReq {
                 name: "Odd pattern".to_string(),
-                field: None,
-                match_type: "contains".to_string(),
+                field: FilterField::Both,
+                match_type: MatchType::Contains,
                 pattern: "(unclosed".to_string(),
                 feeds: None,
             }),
@@ -369,7 +378,7 @@ mod tests {
             Json(PatchFilterReq {
                 name: None,
                 field: None,
-                match_type: Some("regex".to_string()),
+                match_type: Some(MatchType::Regex),
                 pattern: None,
                 enabled: None,
                 feeds: None,
@@ -382,7 +391,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.match_type, "contains");
+        assert_eq!(stored.match_type, MatchType::Contains);
         assert_eq!(stored.pattern, "(unclosed");
     }
 }
