@@ -1,4 +1,7 @@
 use super::{Db, DbResult, FeedScope};
+use crate::feed::FeedHints;
+use crate::http::Validators;
+use chrono::Weekday;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -44,6 +47,52 @@ impl Feed {
             &self.display_url
         }
     }
+
+    pub fn hints(&self) -> FeedHints {
+        FeedHints {
+            ttl_secs: self.ttl_secs,
+            skip_hours: self
+                .skip_hours
+                .split(',')
+                .filter_map(|h| h.parse().ok())
+                .collect(),
+            skip_days: self
+                .skip_days
+                .split(',')
+                .filter_map(|d| d.parse().ok())
+                .collect(),
+        }
+    }
+
+    pub fn validators(&self) -> Validators {
+        Validators {
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollUpdate {
+    pub last_refresh: Option<i64>,
+    pub next_poll_at: i64,
+    pub failure_count: i64,
+    pub disabled: bool,
+    pub last_error: Option<String>,
+    pub validators: Option<Validators>,
+    pub moved_to: Option<String>,
+    pub redirected_to: Option<String>,
+    pub hints: Option<FeedHints>,
+}
+
+fn skip_hours_text(hints: &FeedHints) -> String {
+    let hours: Vec<String> = hints.skip_hours.iter().map(u32::to_string).collect();
+    hours.join(",")
+}
+
+fn skip_days_text(hints: &FeedHints) -> String {
+    let days: Vec<String> = hints.skip_days.iter().map(Weekday::to_string).collect();
+    days.join(",")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,13 +201,13 @@ pub async fn update_feed_last_refresh(
     Ok(())
 }
 
-pub async fn record_poll(db: &Db, pk: i64, update: &crate::poll::PollUpdate) -> DbResult<()> {
+pub async fn record_poll(db: &Db, pk: i64, update: &PollUpdate) -> DbResult<()> {
     let validators_provided = update.validators.is_some();
     let validators = update.validators.clone().unwrap_or_default();
     let hints_provided = update.hints.is_some();
     let hints = update.hints.clone().unwrap_or_default();
-    let skip_hours = hints.skip_hours_text();
-    let skip_days = hints.skip_days_text();
+    let skip_hours = skip_hours_text(&hints);
+    let skip_days = skip_days_text(&hints);
     sqlx::query!(
         r#"UPDATE feed
            SET last_refresh = COALESCE(?, last_refresh),
@@ -456,5 +505,19 @@ mod tests {
             due_pks,
             std::collections::HashSet::from([due_null.pk, due_past.pk])
         );
+    }
+
+    #[test]
+    fn hints_round_trip_through_feed_columns() {
+        let hints = FeedHints {
+            ttl_secs: Some(600),
+            skip_hours: vec![0, 23],
+            skip_days: vec![Weekday::Sat, Weekday::Sun],
+        };
+        let mut f = make_feed("https://example.com/feed", "");
+        f.ttl_secs = hints.ttl_secs;
+        f.skip_hours = skip_hours_text(&hints);
+        f.skip_days = skip_days_text(&hints);
+        assert_eq!(f.hints(), hints);
     }
 }

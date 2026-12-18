@@ -8,8 +8,8 @@ use super::AppError;
 use crate::{
     AppState,
     database::{FeedScope, StarredArticles, list_categories, list_feeds, list_starred_articles},
-    feed,
     opml::{self, export_opml},
+    subscribe,
 };
 
 pub async fn upload_opml(
@@ -22,7 +22,7 @@ pub async fn upload_opml(
         let opml_bytes = field.bytes().await?;
         let opml_str = str::from_utf8(&opml_bytes)?;
         let feeds = opml::parse_opml(opml_str)?;
-        feed::import_opml_feeds(&db, &http, &atproto, feeds).await?;
+        subscribe::import_opml_feeds(&db, &http, &atproto, feeds).await?;
     }
 
     Ok(StatusCode::CREATED)
@@ -46,8 +46,8 @@ pub async fn get_export_starred_articles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{Db, ParsedArticle, create_articles, create_feed, mark_articles_starred};
-    use chrono::Utc;
+    use crate::database::{Db, create_articles, create_feed, mark_articles_starred};
+    use crate::feed::ParsedArticle;
 
     async fn test_state() -> AppState {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -112,7 +112,7 @@ mod tests {
                 title: Some("Title".into()),
                 content: "content".into(),
                 summary: None,
-                published_at: Utc::now(),
+                published_at: "2026-01-01T00:00:00Z".parse().unwrap(),
             }],
             &[],
         )

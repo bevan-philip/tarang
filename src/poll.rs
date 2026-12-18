@@ -1,100 +1,15 @@
-use chrono::{Datelike, Timelike, Weekday};
-use reqwest::header::{
-    CACHE_CONTROL, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
-    RETRY_AFTER,
-};
+use chrono::{Datelike, Timelike};
+use reqwest::header::{CACHE_CONTROL, HeaderMap, RETRY_AFTER};
 
 use crate::atproto::{AtprotoError, PublicationUri};
-use crate::database::Feed;
-use crate::feed::{ParsedFeedResult, parse_feed};
-use crate::http::{Redirect, Response};
+use crate::database::{Feed, PollUpdate};
+use crate::feed::{FeedHints, ParsedFeedResult, parse_feed};
+use crate::http::{Redirect, Response, Validators, http_error_message};
 
 const MAX_FAILURES: i64 = 10;
 const MAX_BACKOFF_SECS: i64 = 7 * 24 * 60 * 60;
-const ERROR_BODY_CHARS: usize = 500;
 const DAY_SECS: i64 = 24 * 60 * 60;
 const MAX_JITTER_SECS: i64 = 600;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FeedHints {
-    pub ttl_secs: Option<i64>,
-    pub skip_hours: Vec<u32>,
-    pub skip_days: Vec<Weekday>,
-}
-
-impl FeedHints {
-    pub fn of(feed: &Feed) -> Self {
-        FeedHints {
-            ttl_secs: feed.ttl_secs,
-            skip_hours: feed
-                .skip_hours
-                .split(',')
-                .filter_map(|h| h.parse().ok())
-                .collect(),
-            skip_days: feed
-                .skip_days
-                .split(',')
-                .filter_map(|d| d.parse().ok())
-                .collect(),
-        }
-    }
-
-    pub fn skip_hours_text(&self) -> String {
-        let hours: Vec<String> = self.skip_hours.iter().map(u32::to_string).collect();
-        hours.join(",")
-    }
-
-    pub fn skip_days_text(&self) -> String {
-        let days: Vec<String> = self.skip_days.iter().map(Weekday::to_string).collect();
-        days.join(",")
-    }
-
-    fn skips(&self, ts: i64) -> bool {
-        let Some(time) = chrono::DateTime::from_timestamp(ts, 0) else {
-            return false;
-        };
-        self.skip_hours.contains(&time.hour()) || self.skip_days.contains(&time.weekday())
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Validators {
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-}
-
-impl Validators {
-    pub fn of(feed: &Feed) -> Self {
-        Validators {
-            etag: feed.etag.clone(),
-            last_modified: feed.last_modified.clone(),
-        }
-    }
-
-    pub fn from_headers(headers: &HeaderMap) -> Self {
-        let get = |name| {
-            headers
-                .get(name)
-                .and_then(|v: &HeaderValue| v.to_str().ok())
-                .map(str::to_string)
-        };
-        Validators {
-            etag: get(ETAG),
-            last_modified: get(LAST_MODIFIED),
-        }
-    }
-
-    pub fn request_headers(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        if let Some(value) = self.etag.as_deref().and_then(|v| v.parse().ok()) {
-            headers.insert(IF_NONE_MATCH, value);
-        }
-        if let Some(value) = self.last_modified.as_deref().and_then(|v| v.parse().ok()) {
-            headers.insert(IF_MODIFIED_SINCE, value);
-        }
-        headers
-    }
-}
 
 pub enum Fetch {
     Updated {
@@ -200,17 +115,9 @@ fn fetch(response: &Response, now: i64) -> Fetch {
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| parse_retry_after(v, now)),
-            body: error_body(&response.body),
+            body: response.error_body(),
         },
     }
-}
-
-pub fn error_body(body: &[u8]) -> String {
-    String::from_utf8_lossy(body)
-        .trim()
-        .chars()
-        .take(ERROR_BODY_CHARS)
-        .collect()
 }
 
 pub fn max_age(headers: &HeaderMap) -> Option<i64> {
@@ -229,19 +136,6 @@ pub fn parse_retry_after(value: &str, now: i64) -> Option<i64> {
     }
     let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
     Some((date.timestamp() - now).max(0))
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PollUpdate {
-    pub last_refresh: Option<i64>,
-    pub next_poll_at: i64,
-    pub failure_count: i64,
-    pub disabled: bool,
-    pub last_error: Option<String>,
-    pub validators: Option<Validators>,
-    pub moved_to: Option<String>,
-    pub redirected_to: Option<String>,
-    pub hints: Option<FeedHints>,
 }
 
 fn backoff(refresh_interval: i64, failure_count: i64) -> i64 {
@@ -272,7 +166,7 @@ fn failed(
     let retry_after = retry_after.unwrap_or(0).min(MAX_BACKOFF_SECS);
     let delay = backoff(feed.refresh_interval, failure_count).max(retry_after);
     PollUpdate {
-        next_poll_at: schedule(feed, &FeedHints::of(feed), delay, now),
+        next_poll_at: schedule(feed, &feed.hints(), delay, now),
         failure_count,
         disabled: may_disable && failure_count >= MAX_FAILURES,
         last_error: Some(message),
@@ -315,10 +209,17 @@ pub(crate) fn jitter(pk: i64, interval: i64) -> i64 {
     }
 }
 
+fn skips(hints: &FeedHints, ts: i64) -> bool {
+    let Some(time) = chrono::DateTime::from_timestamp(ts, 0) else {
+        return false;
+    };
+    hints.skip_hours.contains(&time.hour()) || hints.skip_days.contains(&time.weekday())
+}
+
 fn schedule(feed: &Feed, hints: &FeedHints, delay: i64, now: i64) -> i64 {
     let mut at = now + delay + jitter(feed.pk, delay);
     for _ in 0..(7 * 24) {
-        if !hints.skips(at) {
+        if !skips(hints, at) {
             break;
         }
         at = at - at.rem_euclid(3600) + 3600;
@@ -337,7 +238,7 @@ pub fn next_state(feed: &Feed, outcome: &Outcome, moved_to_taken: bool, now: i64
     };
 
     let success = |validators: Option<Validators>, hints: Option<FeedHints>, max_age| {
-        let known_hints = hints.clone().unwrap_or_else(|| FeedHints::of(feed));
+        let known_hints = hints.clone().unwrap_or_else(|| feed.hints());
         let delay = success_interval(feed, &known_hints, max_age);
         let update = PollUpdate {
             last_refresh: Some(now),
@@ -391,14 +292,6 @@ pub fn next_state(feed: &Feed, outcome: &Outcome, moved_to_taken: bool, now: i64
             body,
         } => failure(http_error_message(*status, body), *retry_after, true),
         Fetch::RequestError(message) => failure(message.clone(), None, true),
-    }
-}
-
-pub fn http_error_message(status: u16, body: &str) -> String {
-    if body.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        format!("HTTP {status}: {body}")
     }
 }
 
@@ -492,22 +385,6 @@ mod tests {
             })
             .collect();
         interpret(&response, NOW)
-    }
-
-    #[test]
-    fn request_headers_echo_validators_unaltered() {
-        let validators = Validators {
-            etag: Some("W/\"abc\"".to_string()),
-            last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".to_string()),
-        };
-        let headers = validators.request_headers();
-        assert_eq!(headers[IF_NONE_MATCH], "W/\"abc\"");
-        assert_eq!(headers[IF_MODIFIED_SINCE], "Mon, 01 Jan 2026 00:00:00 GMT");
-    }
-
-    #[test]
-    fn first_request_is_unconditional() {
-        assert!(Validators::default().request_headers().is_empty());
     }
 
     #[test]
@@ -816,7 +693,7 @@ mod tests {
         let hints = FeedHints {
             ttl_secs: None,
             skip_hours: vec![],
-            skip_days: vec![Weekday::Mon],
+            skip_days: vec![chrono::Weekday::Mon],
         };
         let tuesday_midnight = monday_9am + 15 * 3600;
         assert_eq!(schedule(&f, &hints, 3600, monday_9am), tuesday_midnight);
@@ -831,20 +708,6 @@ mod tests {
         };
         let at = schedule(&feed(0), &hints, 3600, NOW);
         assert!(at > NOW);
-    }
-
-    #[test]
-    fn hints_round_trip_through_feed_columns() {
-        let hints = FeedHints {
-            ttl_secs: Some(600),
-            skip_hours: vec![0, 23],
-            skip_days: vec![Weekday::Sat, Weekday::Sun],
-        };
-        let mut f = feed(0);
-        f.ttl_secs = hints.ttl_secs;
-        f.skip_hours = hints.skip_hours_text();
-        f.skip_days = hints.skip_days_text();
-        assert_eq!(FeedHints::of(&f), hints);
     }
 
     #[test]

@@ -4,9 +4,9 @@ use crate::database::{
     self, Db, DbError, DbResult, Feed, list_feeds_due_for_refresh_at, record_poll,
 };
 use crate::feed::log_skipped;
-use crate::filter::{self, CompiledFilter};
+use crate::filter::CompiledFilter;
 use crate::http;
-use crate::poll::{self, Fetch, Validators};
+use crate::poll::{self, Fetch};
 use futures::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,7 +23,7 @@ pub async fn sync_feeds_at(
     now: i64,
 ) -> DbResult<SyncSummary> {
     let feeds = list_feeds_due_for_refresh_at(db, now).await?;
-    let filters = Arc::new(filter::load_compiled_filters(db).await?);
+    let filters = Arc::new(database::load_compiled_filters(db).await?);
 
     // Feeds on one host are polled one after the other; hosts in parallel.
     let results: Vec<(Feed, DbResult<Option<String>>)> =
@@ -76,7 +76,7 @@ async fn poll_feed(
             poll::interpret_publication(atproto::fetch_publication(client, atproto, &uri).await)
         }
         Err(_) => {
-            let headers = Validators::of(feed).request_headers();
+            let headers = feed.validators().request_headers();
             let response = http::get(client, &feed.url, headers)
                 .await
                 .map_err(|e| http::describe_error(&e));

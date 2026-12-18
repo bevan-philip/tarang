@@ -1,7 +1,10 @@
-use reqwest::header::{HeaderMap, LOCATION};
+use reqwest::header::{
+    ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
+};
 
 const PROJECT_URL: &str = "https://github.com/bevan-philip/tarang";
 const MAX_REDIRECTS: usize = 10;
+const ERROR_BODY_CHARS: usize = 500;
 
 // Redirects are followed by `get` rather than reqwest, so that callers can
 // see each hop and act on permanent moves.
@@ -28,6 +31,56 @@ pub struct Response {
     pub headers: HeaderMap,
     pub body: Vec<u8>,
     pub redirects: Vec<Redirect>,
+}
+
+impl Response {
+    pub fn error_body(&self) -> String {
+        String::from_utf8_lossy(&self.body)
+            .trim()
+            .chars()
+            .take(ERROR_BODY_CHARS)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl Validators {
+    pub fn from_headers(headers: &HeaderMap) -> Self {
+        let get = |name| {
+            headers
+                .get(name)
+                .and_then(|v: &HeaderValue| v.to_str().ok())
+                .map(str::to_string)
+        };
+        Validators {
+            etag: get(ETAG),
+            last_modified: get(LAST_MODIFIED),
+        }
+    }
+
+    pub fn request_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = self.etag.as_deref().and_then(|v| v.parse().ok()) {
+            headers.insert(IF_NONE_MATCH, value);
+        }
+        if let Some(value) = self.last_modified.as_deref().and_then(|v| v.parse().ok()) {
+            headers.insert(IF_MODIFIED_SINCE, value);
+        }
+        headers
+    }
+}
+
+pub fn http_error_message(status: u16, body: &str) -> String {
+    if body.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {body}")
+    }
 }
 
 pub async fn get(
@@ -99,6 +152,22 @@ fn user_agent(release_tag: Option<&str>, package_version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_headers_echo_validators_unaltered() {
+        let validators = Validators {
+            etag: Some("W/\"abc\"".to_string()),
+            last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".to_string()),
+        };
+        let headers = validators.request_headers();
+        assert_eq!(headers[IF_NONE_MATCH], "W/\"abc\"");
+        assert_eq!(headers[IF_MODIFIED_SINCE], "Mon, 01 Jan 2026 00:00:00 GMT");
+    }
+
+    #[test]
+    fn first_request_is_unconditional() {
+        assert!(Validators::default().request_headers().is_empty());
+    }
 
     #[test]
     fn user_agent_uses_release_tag_without_v_prefix() {

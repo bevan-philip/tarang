@@ -1,6 +1,6 @@
-use super::{Db, DbResult, FeedScope, clear_matches_for_articles, record_filter_matches};
-use crate::filter::CompiledFilter;
-use chrono::Utc;
+use super::{Db, DbResult, FeedScope};
+use crate::feed::ParsedArticle;
+use crate::filter::{self, CompiledFilter};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
@@ -16,15 +16,6 @@ pub struct Article {
     pub summary: Option<String>,
     pub published_at: Option<i64>,
     pub retrieved_at: i64,
-}
-
-pub struct ParsedArticle {
-    pub url: String,
-    pub guid: String,
-    pub title: Option<String>,
-    pub content: String,
-    pub summary: Option<String>,
-    pub published_at: chrono::DateTime<Utc>,
 }
 
 pub async fn create_articles(
@@ -72,6 +63,66 @@ pub async fn create_articles(
     record_filter_matches(db, &inserted, filters).await?;
 
     Ok(inserted)
+}
+
+async fn clear_matches_for_articles(db: &Db, article_pks: &[i64]) -> DbResult<()> {
+    if article_pks.is_empty() {
+        return Ok(());
+    }
+
+    let mut qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("DELETE FROM article_filter_match WHERE article IN (");
+
+    let mut separated = qb.separated(", ");
+    for pk in article_pks {
+        separated.push_bind(pk);
+    }
+    qb.push(")");
+
+    qb.build().execute(&db.write).await?;
+
+    Ok(())
+}
+
+pub async fn record_filter_matches(
+    db: &Db,
+    articles: &[Article],
+    filters: &[CompiledFilter],
+) -> DbResult<()> {
+    if articles.is_empty() || filters.is_empty() {
+        return Ok(());
+    }
+
+    let pairs = compute_filter_matches(articles, filters);
+
+    if pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("INSERT OR IGNORE INTO article_filter_match (article, filter) ");
+
+    qb.push_values(pairs, |mut b, (article_pk, filter_pk)| {
+        b.push_bind(article_pk).push_bind(filter_pk);
+    });
+
+    qb.build().execute(&db.write).await?;
+
+    Ok(())
+}
+
+fn compute_filter_matches(articles: &[Article], filters: &[CompiledFilter]) -> Vec<(i64, i64)> {
+    articles
+        .iter()
+        .flat_map(|article| {
+            let title = article.title.as_deref().unwrap_or("");
+            let content = article.content.as_str();
+            filters
+                .iter()
+                .filter(move |f| f.applies_to(article.feed) && filter::matches(f, title, content))
+                .map(|f| (article.pk, f.pk))
+        })
+        .collect()
 }
 
 pub async fn list_all_articles(db: &Db) -> DbResult<Vec<Article>> {
@@ -353,7 +404,7 @@ mod tests {
             title: Some(title.into()),
             content: String::new(),
             summary: None,
-            published_at: Utc::now(),
+            published_at: "2026-01-01T00:00:00Z".parse().unwrap(),
         }
     }
 
@@ -429,5 +480,63 @@ mod tests {
 
         assert_eq!(titles_for_feed(&db, first).await, vec!["Shared"]);
         assert_eq!(titles_for_feed(&db, second).await, vec!["Shared"]);
+    }
+
+    fn fake_article(pk: i64, feed: i64, title: &str, content: &str) -> Article {
+        Article {
+            pk,
+            feed,
+            url: format!("https://example.com/{pk}"),
+            guid: format!("guid-{pk}"),
+            title: Some(title.to_string()),
+            content: content.to_string(),
+            summary: None,
+            published_at: Some(1000),
+            retrieved_at: 2000,
+        }
+    }
+
+    #[test]
+    fn compute_filter_matches_global_filter_across_feeds() {
+        let articles = vec![
+            fake_article(1, 10, "crypto news", ""),
+            fake_article(2, 20, "crypto update", ""),
+        ];
+        let filters = vec![contains_filter("crypto")];
+        let mut pairs = compute_filter_matches(&articles, &filters);
+        pairs.sort();
+        assert_eq!(pairs, vec![(1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn compute_filter_matches_scoped_filter() {
+        let articles = vec![
+            fake_article(1, 10, "crypto news", ""),
+            fake_article(2, 20, "crypto update", ""),
+        ];
+        let mut filter = contains_filter("crypto");
+        filter.feeds = Some(std::collections::HashSet::from([10]));
+        let pairs = compute_filter_matches(&articles, std::slice::from_ref(&filter));
+        assert_eq!(pairs, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn compute_filter_matches_no_match() {
+        let articles = vec![fake_article(1, 10, "unrelated", "")];
+        let filters = vec![contains_filter("crypto")];
+        assert!(compute_filter_matches(&articles, &filters).is_empty());
+    }
+
+    #[test]
+    fn compute_filter_matches_empty_inputs() {
+        assert!(compute_filter_matches(&[], &[]).is_empty());
+        let filters = vec![contains_filter("crypto")];
+        assert!(compute_filter_matches(&[], &filters).is_empty());
+        let articles = vec![fake_article(1, 10, "crypto news", "")];
+        assert!(compute_filter_matches(&articles, &[]).is_empty());
+    }
+
+    fn contains_filter(pattern: &str) -> CompiledFilter {
+        filter::compile_filter(1, "both", "contains", pattern, None).unwrap()
     }
 }

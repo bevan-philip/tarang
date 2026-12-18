@@ -2,8 +2,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::AtprotoConfig;
-use crate::database::ParsedArticle;
-use crate::feed::{ParsedFeedResult, SkipReason};
+use crate::feed::{ParsedArticle, ParsedFeedResult, SkipReason};
 use crate::http;
 
 pub const PUBLICATION: &str = "site.standard.publication";
@@ -18,7 +17,7 @@ const PAGE_SIZE: &str = "100";
 pub enum AtprotoError {
     #[error("request to {url} failed: {message}")]
     Request { url: String, message: String },
-    #[error("request to {url} failed: {}", crate::poll::http_error_message(*status, body))]
+    #[error("request to {url} failed: {}", crate::http::http_error_message(*status, body))]
     Http {
         url: String,
         status: u16,
@@ -136,7 +135,7 @@ async fn get_json<T: DeserializeOwned>(
         return Err(AtprotoError::Http {
             url: url.to_string(),
             status: response.status,
-            body: crate::poll::error_body(&response.body),
+            body: response.error_body(),
         });
     }
     serde_json::from_slice(&response.body)

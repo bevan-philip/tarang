@@ -296,8 +296,8 @@ pub async fn list_starred_articles_with_feed(db: &Db) -> DbResult<Vec<StarredArt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{ParsedArticle, create_articles, create_feed};
-    use chrono::Utc;
+    use crate::database::{create_articles, create_feed};
+    use crate::feed::ParsedArticle;
 
     async fn test_db() -> Db {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -335,7 +335,7 @@ mod tests {
                 title: Some("Title".into()),
                 content: "content".into(),
                 summary: None,
-                published_at: Utc::now(),
+                published_at: "2026-01-01T00:00:00Z".parse().unwrap(),
             }],
             &[],
         )
