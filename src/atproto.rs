@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::AtprotoConfig;
-use crate::feed::{ParsedArticle, ParsedFeedResult, SkipReason};
+use crate::feed::{ParsedArticle, ParsedFeedResult, SkipReason, excerpt_text};
 use crate::http;
 
 pub const PUBLICATION: &str = "site.standard.publication";
@@ -238,13 +238,15 @@ fn document_article(
     let Ok(published_at) = chrono::DateTime::parse_from_rfc3339(&document.published_at) else {
         return Err(SkipReason::NoDate { url });
     };
-    let summary = document
-        .description
-        .map(|d| quick_xml::escape::escape(d.as_str()).into_owned());
+    let summary = document.description.as_deref().and_then(excerpt_text);
     let content = document
         .text_content
         .map(|text| text_to_html(&text))
-        .or_else(|| summary.clone())
+        .or_else(|| {
+            document
+                .description
+                .map(|d| quick_xml::escape::escape(d.as_str()).into_owned())
+        })
         .unwrap_or_default();
     Ok(ParsedArticle {
         url,
@@ -625,7 +627,7 @@ mod tests {
         assert_eq!(article.title.as_deref(), Some("Post-Quantum Atproto"));
         assert_eq!(
             article.summary.as_deref(),
-            Some("Where atproto stands &amp; what&apos;s next")
+            Some("Where atproto stands & what's next")
         );
         assert_eq!(
             article.content,

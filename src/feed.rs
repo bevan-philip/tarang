@@ -1,7 +1,11 @@
 use chrono::{Utc, Weekday};
 use quick_xml::events::Event;
 
-use feed_rs::{model::Entry, model::Feed as ParsedFeed, parser};
+use feed_rs::{
+    model::{Entry, Feed as ParsedFeed, FeedType, Text},
+    parser,
+};
+use html2text::render::TrivialDecorator;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -158,11 +162,12 @@ pub fn log_skipped(skipped: &[SkipReason]) {
 }
 
 fn process_feed(feed: ParsedFeed) -> (Vec<ParsedArticle>, Vec<SkipReason>) {
+    let feed_type = feed.feed_type;
     let mut articles = Vec::new();
     let mut skipped = Vec::new();
 
     for entry in feed.entries {
-        match create_parsed_article(entry) {
+        match create_parsed_article(entry, &feed_type) {
             Ok(article) => articles.push(article),
             Err(reason) => skipped.push(reason),
         }
@@ -171,7 +176,55 @@ fn process_feed(feed: ParsedFeed) -> (Vec<ParsedArticle>, Vec<SkipReason>) {
     (articles, skipped)
 }
 
-fn create_parsed_article(entry: Entry) -> Result<ParsedArticle, SkipReason> {
+const EXCERPT_MAX_CHARS: usize = 300;
+
+/// Collapses whitespace and cuts plain text to a short excerpt, on a word
+/// boundary where there is one. `None` if there is no text.
+pub fn excerpt_text(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= EXCERPT_MAX_CHARS {
+        return Some(text);
+    }
+    // Cutting at the last space, or before the last char when there is none,
+    // leaves room for the ellipsis.
+    let head: String = text.chars().take(EXCERPT_MAX_CHARS).collect();
+    let cut = head
+        .rfind(' ')
+        .or_else(|| head.char_indices().last().map(|(i, _)| i))
+        .unwrap_or(0);
+    Some(format!("{}…", &head[..cut]))
+}
+
+// Publishers often put the whole article in an RSS <description>, so a
+// feed's summary can't be assumed to be short, or to be plain text.
+fn excerpt_html(html: &str) -> Option<String> {
+    // Lines are joined again by excerpt_text, so the width only has to be
+    // longer than any word that could fit in an excerpt.
+    const WIDTH: usize = 10_000;
+    let text = html2text::config::with_decorator(TrivialDecorator::new())
+        .raw_mode(true)
+        .allow_width_overflow()
+        .string_from_read(html.as_bytes(), WIDTH)
+        .ok()?;
+    excerpt_text(&text)
+}
+
+// Atom and JSON Feed say whether a summary is plain text, where a "<" is
+// literal. RSS doesn't, and feed-rs labels RSS 1.0 descriptions as plain text
+// even though they often hold HTML.
+fn excerpt_summary(summary: &Text, feed_type: &FeedType) -> Option<String> {
+    let typed = matches!(feed_type, FeedType::Atom | FeedType::JSON);
+    if typed && summary.content_type.as_str() == "text/plain" {
+        excerpt_text(&summary.content)
+    } else {
+        excerpt_html(&summary.content)
+    }
+}
+
+fn create_parsed_article(entry: Entry, feed_type: &FeedType) -> Result<ParsedArticle, SkipReason> {
     let Some(link) = entry.links.first() else {
         return Err(SkipReason::NoLink { entry_id: entry.id });
     };
@@ -182,12 +235,15 @@ fn create_parsed_article(entry: Entry) -> Result<ParsedArticle, SkipReason> {
         });
     };
 
-    let summary = entry.summary.as_ref().map(|s| s.content.clone());
+    let summary = entry
+        .summary
+        .as_ref()
+        .and_then(|s| excerpt_summary(s, feed_type));
 
     let content = entry
         .content
         .and_then(|c| c.body)
-        .or_else(|| summary.clone())
+        .or(entry.summary.map(|s| s.content))
         .unwrap_or_default();
 
     let title = entry.title.map(|t| t.content);
@@ -377,6 +433,97 @@ mod tests {
         let result = parse_feed(with_neither.as_bytes(), BASE_URI).unwrap();
         assert_eq!(result.articles[0].content, "");
         assert_eq!(result.articles[0].summary, None);
+    }
+
+    #[test]
+    fn full_article_in_description_is_kept_as_content_but_excerpted_as_summary() {
+        let body = format!("<p>{}</p>", "word ".repeat(200));
+        let xml = format!(
+            r#"<rss version="2.0"><channel>
+            <title>Feed</title><link>https://example.com</link>
+            <item>
+                <link>https://example.com/a</link>
+                <pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate>
+                <description><![CDATA[{body}]]></description>
+            </item>
+            </channel></rss>"#
+        );
+        let result = parse_feed(xml.as_bytes(), BASE_URI).unwrap();
+        assert_eq!(result.articles[0].content, body);
+        let summary = result.articles[0].summary.as_deref().unwrap();
+        assert!(summary.starts_with("word word"));
+        assert!(summary.ends_with("word…"));
+        assert!(summary.chars().count() <= EXCERPT_MAX_CHARS);
+    }
+
+    #[test]
+    fn excerpt_html_keeps_only_readable_text() {
+        assert_eq!(
+            excerpt_html(
+                "<style>p {}</style><h1>Title</h1><p>Fish &amp; <b>ch</b>ips<br>twice</p>\n<script>x()</script>"
+            )
+            .as_deref(),
+            Some("Title Fish & chips twice")
+        );
+        assert_eq!(excerpt_html(r#"<p><img src="a.png"></p>"#), None);
+        assert_eq!(
+            excerpt_html(
+                "<p>See <a href=\"/x\">this</a>.</p><table><tr><td>a</td><td>b</td></tr></table>"
+            )
+            .as_deref(),
+            Some("See this. a b")
+        );
+    }
+
+    #[test]
+    fn atom_summary_is_read_as_its_declared_type() {
+        let summary_of = |attrs: &str| {
+            let xml = format!(
+                r#"<feed xmlns="http://www.w3.org/2005/Atom">
+                <title>Feed</title>
+                <link href="https://example.com"/>
+                <entry>
+                    <id>urn:test:a</id>
+                    <link href="https://example.com/a"/>
+                    <updated>2026-01-01T00:00:00Z</updated>
+                    <summary{attrs}>Use &lt;b&gt;this&lt;/b&gt;</summary>
+                </entry>
+            </feed>"#
+            );
+            let mut result = parse_feed(xml.as_bytes(), BASE_URI).unwrap();
+            result.articles.remove(0).summary
+        };
+        assert_eq!(summary_of("").as_deref(), Some("Use <b>this</b>"));
+        assert_eq!(
+            summary_of(r#" type="text""#).as_deref(),
+            Some("Use <b>this</b>")
+        );
+        assert_eq!(summary_of(r#" type="html""#).as_deref(), Some("Use this"));
+    }
+
+    #[test]
+    fn rss1_description_is_read_as_html() {
+        let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel><title>Feed</title><link>https://example.com</link></channel>
+            <item>
+                <title>A</title>
+                <link>https://example.com/a</link>
+                <dc:date>2026-01-01T00:00:00Z</dc:date>
+                <description>&lt;p&gt;Some &lt;b&gt;text&lt;/b&gt;&lt;/p&gt;</description>
+            </item>
+        </rdf:RDF>"#;
+        let result = parse_feed(xml.as_bytes(), BASE_URI).unwrap();
+        assert_eq!(result.articles[0].summary.as_deref(), Some("Some text"));
+    }
+
+    #[test]
+    fn excerpt_text_cuts_by_chars_not_bytes() {
+        let exact = "é".repeat(EXCERPT_MAX_CHARS);
+        assert_eq!(excerpt_text(&exact).as_deref(), Some(exact.as_str()));
+
+        let cut = excerpt_text(&"é".repeat(EXCERPT_MAX_CHARS + 1)).unwrap();
+        assert_eq!(cut, format!("{}…", "é".repeat(EXCERPT_MAX_CHARS - 1)));
     }
 
     #[test]
