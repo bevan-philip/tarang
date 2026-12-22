@@ -238,7 +238,11 @@ fn document_article(
     let Ok(published_at) = chrono::DateTime::parse_from_rfc3339(&document.published_at) else {
         return Err(SkipReason::NoDate { url });
     };
-    let summary = document.description.as_deref().and_then(excerpt_text);
+    let summary = document
+        .description
+        .as_deref()
+        .and_then(excerpt_text)
+        .or_else(|| document.text_content.as_deref().and_then(excerpt_text));
     let content = document
         .text_content
         .map(|text| text_to_html(&text))
@@ -648,6 +652,19 @@ mod tests {
         let feed = publication_feed(&publication_uri(), publication(), documents).unwrap();
         assert_eq!(feed.articles[0].url, "https://atproto.com/blog/a");
         assert_eq!(feed.articles[0].content, "Summary");
+    }
+
+    #[test]
+    fn document_without_description_is_summarised_from_its_text() {
+        let documents = vec![document(
+            "a",
+            serde_json::json!({
+                "site": URI, "path": "a", "title": "A",
+                "textContent": "First.\n\n<Second>", "publishedAt": "2026-01-01T00:00:00Z"
+            }),
+        )];
+        let feed = publication_feed(&publication_uri(), publication(), documents).unwrap();
+        assert_eq!(feed.articles[0].summary.as_deref(), Some("First. <Second>"));
     }
 
     #[test]

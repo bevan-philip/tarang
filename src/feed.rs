@@ -2,7 +2,7 @@ use chrono::{Utc, Weekday};
 use quick_xml::events::Event;
 
 use feed_rs::{
-    model::{Entry, Feed as ParsedFeed, FeedType, Text},
+    model::{Content, Entry, Feed as ParsedFeed, FeedType},
     parser,
 };
 use html2text::render::TrivialDecorator;
@@ -212,16 +212,25 @@ fn excerpt_html(html: &str) -> Option<String> {
     excerpt_text(&text)
 }
 
-// Atom and JSON Feed say whether a summary is plain text, where a "<" is
-// literal. RSS doesn't, and feed-rs labels RSS 1.0 descriptions as plain text
-// even though they often hold HTML.
-fn excerpt_summary(summary: &Text, feed_type: &FeedType) -> Option<String> {
+// Atom and JSON Feed say whether text is plain, where a "<" is literal. RSS
+// doesn't, and feed-rs labels RSS 1.0 descriptions as plain text even though
+// they often hold HTML.
+fn excerpt(text: &str, content_type: &str, feed_type: &FeedType) -> Option<String> {
     let typed = matches!(feed_type, FeedType::Atom | FeedType::JSON);
-    if typed && summary.content_type.as_str() == "text/plain" {
-        excerpt_text(&summary.content)
+    if typed && content_type == "text/plain" {
+        excerpt_text(text)
     } else {
-        excerpt_html(&summary.content)
+        excerpt_html(text)
     }
+}
+
+fn excerpt_content(content: &Content, feed_type: &FeedType) -> Option<String> {
+    // Atom content of any other type is base64.
+    if content.content_type.ty() != "text" {
+        return None;
+    }
+    let body = content.body.as_deref()?;
+    excerpt(body, content.content_type.as_str(), feed_type)
 }
 
 fn create_parsed_article(entry: Entry, feed_type: &FeedType) -> Result<ParsedArticle, SkipReason> {
@@ -238,7 +247,11 @@ fn create_parsed_article(entry: Entry, feed_type: &FeedType) -> Result<ParsedArt
     let summary = entry
         .summary
         .as_ref()
-        .and_then(|s| excerpt_summary(s, feed_type));
+        .and_then(|s| excerpt(&s.content, s.content_type.as_str(), feed_type))
+        .or_else(|| {
+            let content = entry.content.as_ref()?;
+            excerpt_content(content, feed_type)
+        });
 
     let content = entry
         .content
@@ -499,6 +512,66 @@ mod tests {
             Some("Use <b>this</b>")
         );
         assert_eq!(summary_of(r#" type="html""#).as_deref(), Some("Use this"));
+    }
+
+    #[test]
+    fn summary_falls_back_to_an_excerpt_of_content() {
+        let summary_of = |description: &str| {
+            let xml = format!(
+                r#"<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+                <title>Feed</title><link>https://example.com</link>
+                <item>
+                    <link>https://example.com/a</link>
+                    <pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate>
+                    {description}
+                    <content:encoded><![CDATA[<p>The <b>article</b></p>]]></content:encoded>
+                </item>
+                </channel></rss>"#
+            );
+            let mut result = parse_feed(xml.as_bytes(), BASE_URI).unwrap();
+            result.articles.remove(0).summary
+        };
+        assert_eq!(summary_of("").as_deref(), Some("The article"));
+        assert_eq!(
+            summary_of(r#"<description><![CDATA[<img src="a.png">]]></description>"#).as_deref(),
+            Some("The article")
+        );
+        assert_eq!(
+            summary_of("<description>Teaser</description>").as_deref(),
+            Some("Teaser")
+        );
+    }
+
+    #[test]
+    fn atom_content_is_excerpted_as_its_declared_type() {
+        let summary_of = |content: &str| {
+            let xml = format!(
+                r#"<feed xmlns="http://www.w3.org/2005/Atom">
+                <title>Feed</title>
+                <link href="https://example.com"/>
+                <entry>
+                    <id>urn:test:a</id>
+                    <link href="https://example.com/a"/>
+                    <updated>2026-01-01T00:00:00Z</updated>
+                    {content}
+                </entry>
+            </feed>"#
+            );
+            let mut result = parse_feed(xml.as_bytes(), BASE_URI).unwrap();
+            result.articles.remove(0).summary
+        };
+        assert_eq!(
+            summary_of(r#"<content type="text">Use &lt;b&gt;</content>"#).as_deref(),
+            Some("Use <b>")
+        );
+        assert_eq!(
+            summary_of(r#"<content type="html">Use &lt;b&gt;this&lt;/b&gt;</content>"#).as_deref(),
+            Some("Use this")
+        );
+        assert_eq!(
+            summary_of(r#"<content type="image/png">iVBORw0KGgo=</content>"#),
+            None
+        );
     }
 
     #[test]
